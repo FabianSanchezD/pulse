@@ -1,10 +1,10 @@
 {
-  "name": "hello-pear-bare",
+  "name": "pulse",
   "version": "0.0.0-rc.0",
-  "description": "Pear Runtime CLI boilerplate using Bare with OTA updater support.",
+  "description": "Social Network for Physical Communities.",
   "private": true,
   "bin": "bin.mjs",
-  "upgrade": "pear://<YOUR_KEY_HERE>",
+  "upgrade": "pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o",
   "scripts": {
     "format": "prettier . --write",
     "test": "brittle-bare test/index.js",
@@ -38,6 +38,7 @@
     "bare-runtime": "1.29.4",
     "brittle": "^3.19.0",
     "lunte": "^1.2.0",
+    "pear": "^3.0.0",
     "prettier": "^3.6.2",
     "prettier-config-holepunch": "^2.0.0"
   },

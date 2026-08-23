@@ -141,6 +141,18 @@ pipe.on('data', (data) => {
 async function handle(data) {
   const raw = data.toString()
 
+  // The foreground asks us to stand down and waits for the reply, so the swarm
+  // gets to unannounce before the IPC pipe is destroyed under us.
+  if (raw === 'pulse:shutdown') {
+    try {
+      await shutdown()
+    } catch {}
+    try {
+      pipe.write('pulse:shutdownComplete')
+    } catch {}
+    return
+  }
+
   if (raw === 'pear:applyUpdate') {
     await pear.ready()
     await pear.updater.applyUpdate()
@@ -192,11 +204,25 @@ function summarise(result) {
 
 // Order matters: leave the topic and drop peer sockets before tearing the swarm
 // down, so we never leave an announcement pointing at a dead process.
-goodbye(async () => {
-  if (network !== null) await network.close()
-  await swarm.destroy()
-  await pear.close()
-  await store.close()
-})
+//
+// Idempotent, because two paths reach it: the foreground asking us to stand down
+// over IPC, and `goodbye` when the worker is signalled directly. Whichever runs
+// first owns the teardown; the other awaits the same promise.
+let teardown = null
+
+function shutdown() {
+  if (teardown === null) {
+    teardown = (async () => {
+      if (network !== null) await network.close()
+      await swarm.destroy()
+      await pear.close()
+      await store.close()
+    })()
+  }
+
+  return teardown
+}
+
+goodbye(shutdown)
 
 bootIdentity().catch((err) => log(`[identity] ${err.message}`))

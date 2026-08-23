@@ -2,6 +2,9 @@ const FramedStream = require('framed-stream')
 const PearRuntime = require('pear-runtime')
 const ReadyResource = require('ready-resource')
 
+// How long to wait for the worker to leave the swarm before giving up on it.
+const SHUTDOWN_TIMEOUT = 5000
+
 module.exports = class App extends ReadyResource {
   constructor({ dir, app, updates, version, upgrade, name, displayName, resetIdentity }) {
     super()
@@ -43,7 +46,13 @@ module.exports = class App extends ReadyResource {
     })
   }
 
-  _close() {
+  // The worker must leave the DHT topic before the pipe goes away. Destroying the
+  // IPC first kills it mid-announce, which leaves a record on the topic pointing
+  // at a dead process -- and those accumulate, until every peer looking the topic
+  // up spends its connection attempts dialling corpses instead of each other.
+  async _close() {
+    await this._drainWorker()
+
     const pipe = this.pipe
     const IPC = this.IPC
 
@@ -52,6 +61,28 @@ module.exports = class App extends ReadyResource {
 
     pipe?.destroy()
     IPC?.destroy()
+  }
+
+  _drainWorker() {
+    if (this.pipe === null) return Promise.resolve()
+
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer)
+        this.off('worker-closed', done)
+        resolve()
+      }
+
+      // Unannouncing is a DHT round trip, so it is not instant -- but it must
+      // never be able to hang the exit either.
+      const timer = setTimeout(() => {
+        this.emit('message', '[pulse] worker did not confirm shutdown, forcing')
+        done()
+      }, SHUTDOWN_TIMEOUT)
+
+      this.on('worker-closed', done)
+      this._send('pulse:shutdown')
+    })
   }
 
   _onmessage(data) {
@@ -66,6 +97,11 @@ module.exports = class App extends ReadyResource {
     if (raw === 'updated') {
       this.emit('updated')
       this._send('pear:applyUpdate')
+      return
+    }
+
+    if (raw === 'pulse:shutdownComplete') {
+      this.emit('worker-closed')
       return
     }
 

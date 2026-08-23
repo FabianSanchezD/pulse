@@ -24,6 +24,7 @@
     "bare-os": "^3.9.0",
     "bare-path": "^3.0.0",
     "bare-process": "^4.5.0",
+    "bare-runtime": "1.29.4",
     "bare-storage": "^1.1.0",
     "compact-encoding": "^3.2.0",
     "corestore": "^7.9.2",
@@ -39,7 +40,6 @@
   },
   "devDependencies": {
     "bare-build": "^1.0.2",
-    "bare-runtime": "1.29.4",
     "brittle": "^3.19.0",
     "lunte": "^1.2.0",
     "pear": "^3.0.0",

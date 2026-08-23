@@ -1,7 +1,8 @@
 {
   "name": "pulse",
+  "productName": "Pulse",
   "version": "0.0.0-rc.0",
-  "description": "Social Network for Physical Communities.",
+  "description": "The local social network",
   "private": true,
   "bin": "bin.mjs",
   "upgrade": "pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o",
@@ -11,12 +12,12 @@
     "lint": "prettier . --check && lunte",
     "start": "bare bin.mjs --no-updates",
     "make": "node scripts/make.js",
-    "make:darwin-arm64": "bare-build --name hello-pear-bare --standalone --host darwin-arm64 --out ./out/darwin-arm64 bin.mjs",
-    "make:darwin-x64": "bare-build --name hello-pear-bare --standalone --host darwin-x64 --out ./out/darwin-x64 bin.mjs",
-    "make:linux-arm64": "bare-build --name hello-pear-bare --standalone --host linux-arm64 --out ./out/linux-arm64 bin.mjs",
-    "make:linux-x64": "bare-build --name hello-pear-bare --standalone --host linux-x64 --out ./out/linux-x64 bin.mjs",
-    "make:win32-arm64": "bare-build --name hello-pear-bare --standalone --host win32-arm64 --out ./out/win32-arm64 bin.mjs",
-    "make:win32-x64": "bare-build --name hello-pear-bare --standalone --host win32-x64 --out ./out/win32-x64 bin.mjs"
+    "make:darwin-arm64": "bare-build --name pulse --standalone --host darwin-arm64 --out ./out/darwin-arm64 bin.mjs",
+    "make:darwin-x64": "bare-build --name pulse --standalone --host darwin-x64 --out ./out/darwin-x64 bin.mjs",
+    "make:linux-arm64": "bare-build --name pulse --standalone --host linux-arm64 --out ./out/linux-arm64 bin.mjs",
+    "make:linux-x64": "bare-build --name pulse --standalone --host linux-x64 --out ./out/linux-x64 bin.mjs",
+    "make:win32-arm64": "bare-build --name pulse --standalone --host win32-arm64 --out ./out/win32-arm64 bin.mjs",
+    "make:win32-x64": "bare-build --name pulse --standalone --host win32-x64 --out ./out/win32-x64 bin.mjs"
   },
   "dependencies": {
     "bare-os": "^3.9.0",
@@ -44,11 +45,11 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/holepunchto/hello-pear-bare.git"
+    "url": "https://github.com/FabianSanchezD/pulse.git"
   },
   "author": "Holepunch Inc",
   "license": "Apache-2.0",
   "bugs": {
-    "url": "https://github.com/holepunchto/hello-pear-bare/issues"
+    "url": "https://github.com/FabianSanchezD/pulse/issues"
   }
 }

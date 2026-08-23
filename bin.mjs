@@ -8,6 +8,11 @@ import pkg from './package.json'
 import App from './app.js'
 
 const appName = pkg.productName || pkg.name
+
+// bare-build lowercases and kebab-cases --name into the executable filename, so the name handed
+// to the updater must be the identifier form (pkg.name), not the display form (productName).
+// A mismatch is a silent OTA failure on case-sensitive filesystems.
+const binaryName = pkg.name
 const isDev = path.basename(Bare.argv[0]) === (isWindows ? 'bare.exe' : 'bare')
 
 const cmd = command(
@@ -37,7 +42,7 @@ const app = new App({
   updates,
   version: pkg.version,
   upgrade: pkg.upgrade,
-  name: isWindows ? appName + '.exe' : appName
+  name: isWindows ? binaryName + '.exe' : binaryName
 })
 
 app.on('message', (message) => console.log(message))

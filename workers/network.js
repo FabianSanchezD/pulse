@@ -17,7 +17,13 @@ const { fingerprint, label } = require('../lib/identity.js')
 // the same string, so every instance derives the same 32-byte topic without any
 // coordination. blake2b via hypercore-crypto (sodium-universal) is the
 // Bare-compatible hash in this ecosystem -- node's `crypto` is not available.
-const DEV_SPACE = 'pulse-dev-space-v1'
+//
+// Bumped to v2 to abandon a topic that had accumulated ~12 stale announcements
+// from processes that exited without unannouncing. Peers looking that topic up
+// spent every connection attempt dialling dead addresses and never found each
+// other. The leak itself is fixed in app.js/workers/main.js; this just gets us
+// off the polluted topic rather than waiting out its DHT expiry.
+const DEV_SPACE = 'pulse-dev-space-v2'
 
 function deriveTopic(name) {
   return crypto.hash(b4a.from(name))

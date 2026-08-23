@@ -1,6 +1,5 @@
 {
   "name": "pulse",
-  "productName": "Pulse",
   "version": "0.0.0-rc.0",
   "description": "The local social network",
   "private": true,

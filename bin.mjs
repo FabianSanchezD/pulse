@@ -10,9 +10,12 @@ import protocol from './lib/protocol.js'
 
 const appName = pkg.productName || pkg.name
 
-// bare-build lowercases and kebab-cases --name into the executable filename, so the name handed
-// to the updater must be the identifier form (pkg.name), not the display form (productName).
-// A mismatch is a silent OTA failure on case-sensitive filesystems.
+// Pulse has exactly one identifier -- `pulse` -- and three tools insist on it independently:
+// `bare-build` lowercases and kebab-cases --name into the executable filename, `pear build`
+// rejects a deployment artifact whose basename is not `productName ?? name`, and `pear install`
+// looks for `by-arch/<host>/app/<name>` when package.json has a `bin`. A display-form
+// `productName` cannot satisfy all three, so the package deliberately has none: a mismatch here
+// is a silent OTA failure on case-sensitive filesystems, not a cosmetic problem.
 const binaryName = pkg.name
 const isDev = path.basename(Bare.argv[0]) === (isWindows ? 'bare.exe' : 'bare')
 

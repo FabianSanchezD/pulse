@@ -7,7 +7,7 @@
   "upgrade": "pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o",
   "scripts": {
     "format": "prettier . --write",
-    "test": "brittle-bare test/index.js test/space.js",
+    "test": "brittle-bare test/index.js test/space.js test/ui.js",
     "lint": "prettier . --check && lunte",
     "start": "bare bin.mjs --no-updates",
     "make": "node scripts/make.js",

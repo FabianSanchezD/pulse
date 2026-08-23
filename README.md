@@ -16,9 +16,13 @@ peer-to-peer and updated peer-to-peer.
 
 ## Status
 
-Early. The foundation is in place — Pear/Bare template verified, Pulse metadata configured,
-standalone binary building and launching, OTA updater wired. **The social network itself is not
-implemented yet.** Next up is Hyperswarm peer connectivity.
+Early, but alive. Two Pulse instances discover each other on a shared Space topic over Hyperswarm,
+introduce themselves with signed identities, and exchange signed posts and replies — no server
+involved at any point. Each installation has a persistent ed25519 identity, and the Pulse Protocol v1
+envelope is defined, validated and signed end to end.
+
+**Nothing is persisted yet.** Posts live only in the moment they are sent; durable replicated social
+history is the next milestone (Corestore, then Autobase).
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for build, run and deployment instructions.
 
@@ -51,6 +55,8 @@ Design commitments:
 - **Public key = identity.** No usernames, no passwords, no auth server. Display names are mutable
   metadata; the short handle is the truth — `fabian · @84ac19`.
 - **Presence is derived, never stored.** Who's online comes from live connection state, not history.
+- **Nothing arriving from a peer is trusted.** Every event is validated against its type's schema and
+  its signature checked against the author key it claims, before anything reaches the screen.
 
 ## Quick start
 
@@ -66,8 +72,8 @@ npm start
 
 ## Roadmap
 
-Peer connectivity → persistent identity → one replicated Space → full-screen TUI → presence →
-replies → files over Hyperdrive → multiple Spaces.
+~~Peer connectivity~~ → ~~protocol v1 + persistent identity~~ → one replicated Space → full-screen
+TUI → presence → files over Hyperdrive → multiple Spaces.
 
 Deliberately out of scope: followers, algorithmic feeds, OAuth, tokens, mobile, web dashboards, and
 anything centralized.

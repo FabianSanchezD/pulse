@@ -7,8 +7,16 @@ it over framed IPC. The worker owns networking, storage and the Pear OTA updater
 ```
 bin.mjs  (foreground CLI/TUI)
    |  framed IPC  (app.js  <->  FramedStream)
-workers/main.js  (Bare worker: pear-runtime + Hyperswarm + Corestore)
+workers/main.js  (Bare worker: pear-runtime + Hyperswarm + Corestore + identity)
+   |
+workers/network.js   Space topic, protomux channel, signed event send/receive
+lib/protocol.js      Pulse Protocol v1: envelope, canonical signing bytes, validation
+lib/identity.js      ed25519 key pair, persistence, fingerprint, sign/verify
 ```
+
+The secret key never leaves the worker. `lib/protocol.js` is pure and has no networking or storage
+dependency, which is why the foreground can import it too — it re-sanitises peer text at render
+time.
 
 > Pear/Bare is not Node.js. There is no `Pear` global in this variant — the API is the embeddable
 > `pear-runtime` module (`PearRuntime.run`). Use `bare-*` packages, not Node built-ins.
@@ -29,10 +37,17 @@ To exercise the updater locally:
 npm start -- --updates
 ```
 
-Useful flags: `--storage <dir>` (isolated storage — **required** when running two instances on one
-machine), `--version`, `--help`.
+Flags:
 
-Expected development output:
+| Flag                 | Purpose                                                                    |
+| -------------------- | -------------------------------------------------------------------------- |
+| `--storage <dir>`    | isolated storage — **required** when running two instances on one machine  |
+| `--name <name>`      | display name to use when creating an identity (skips the first-run prompt) |
+| `--reset-identity`   | delete this installation's identity and mint a new one                     |
+| `--no-updates`       | disable OTA updates for this run                                           |
+| `--version` `--help` |                                                                            |
+
+Expected first-run output:
 
 ```
 PULSE
@@ -41,18 +56,25 @@ The local social network.
 v0.0.0-rc.0 · development mode
 
 Updates: disabled
+Storage: /Users/you/Library/Application Support/Pulse-dev
+PULSE DEV · type a message and press enter, /help for commands, Ctrl+C to quit
 
-CLI ready. Press Ctrl+C to stop.
-
-Application storage: /var/folders/.../T/pear/Pulse/app-storage
-Hello from worker
+No Pulse identity found. Create identity.
+Display name > fabian
+[identity] created fabian · @84ac19
+[network] joined dev space pulse-dev-space-v1
+[network] topic 59a4641cbf385dab...
 ```
 
-`Hello from worker` arriving proves the worker started and IPC is flowing.
+On every later launch the first identity line reads `[identity] you are fabian · @84ac19` — the same
+fingerprint, because the key is loaded rather than generated. `--name` is only consulted when there is
+no identity on disk; it never renames an existing one.
 
-> The `Application storage:` line is printed by the **worker**, which under Bare is a `bare-worker`
-> thread sharing this process's stdout — so its position in the output is non-deterministic. All
-> worker logging must move onto the IPC channel before a full-screen TUI is added.
+In-app commands: `/whoami`, `/peers`, `/reply <id> <text>`, `/help`, `/quit`. Anything else you type
+is broadcast as a signed `post:create`.
+
+> All worker output travels over the IPC channel as structured messages (`app.js._onmessage`), so
+> nothing races the foreground's stdout. That is a prerequisite for the full-screen TUI.
 
 ---
 
@@ -188,6 +210,79 @@ That chain already works in the template and must not be broken: the updater bra
 
 ---
 
+## 8. Pulse Protocol v1 & identity
+
+### Envelope
+
+Every social fact is one immutable event. `protocol` is checked before anything else, so a future
+version is rejected as `unsupported-protocol` rather than misread.
+
+```js
+{
+  protocol: 1,
+  id: '<32 hex chars>',        // 16 random bytes, per-event
+  type: 'peer:hello' | 'post:create' | 'post:reply',
+  author: '<64 hex chars>',    // ed25519 public key = the Pulse identity
+  createdAt: 1755900000000,    // ms epoch
+  payload: { ... },            // shape fixed per type
+  signature: '<128 hex chars>' // ed25519 detached, NOT part of the signed bytes
+}
+```
+
+| type          | payload                  | limits                                       |
+| ------------- | ------------------------ | -------------------------------------------- |
+| `peer:hello`  | `displayName, publicKey` | 1–32 chars; `publicKey` must equal `author`  |
+| `post:create` | `text`                   | 1–500 chars                                  |
+| `post:reply`  | `parentId, text`         | `parentId` is a 32-hex event id; 1–500 chars |
+
+The ordered field list in `TYPES` (lib/protocol.js) is the single source of truth for both the payload
+shape and the canonical signing order, so the two cannot drift apart.
+
+### What gets signed
+
+Never `JSON.stringify`. Key order in a JSON object is an implementation detail, and a signature over a
+nondeterministic serialisation is a signature over nothing. Instead every event is rendered to a
+length-prefixed byte string, which makes the encoding injective:
+
+```
+pulse:event:v1 \n 1 \n <id> \n <type> \n <author> \n <createdAt> \n
+<field count> \n
+<utf8 byteLength>:<value> \n     once per field, in declared order
+```
+
+`pulse:event:v1` is domain separation. Unknown payload keys are dropped during normalisation, so they
+are never signed and a peer padding a valid event cannot invalidate it.
+
+Text is sanitised **before** signing and sanitisation is idempotent, so the sender and the receiver
+derive identical bytes. A peer that signs clean text but puts raw escapes on the wire fails
+verification — the tampering is caught, not rendered.
+
+### Identity
+
+`loadOrCreateIdentity()` / `getPublicIdentity()` / `getFingerprint()` / `sign()` / `verify()` in
+`lib/identity.js`. ed25519 via `hypercore-crypto` (sodium-universal) — the Bare-compatible primitive
+in this stack; `node:crypto` does not exist here.
+
+Stored at `<storage>/identity.json`, mode `0600`, written temp-then-rename so a crash cannot truncate
+a key. `<storage>` is `bare-storage.persistent()/Pulse` (`Pulse-dev` in development), never the
+repository, and the OTA updater swaps the binary and not the storage directory — so identity survives
+restart, reinstall and update. A corrupt or version-mismatched file is refused with an error rather
+than silently replaced, because the alternative is destroying a key.
+
+The public key is the identity; `displayName` is metadata and is explicitly not unique. `@84ac19` is
+the first 6 hex characters of the public key — a human disambiguator, never a security boundary.
+
+### Rejections
+
+Concise warning to the log, event dropped, worker unaffected:
+
+`not-an-object` · `unsupported-protocol` · `unknown-type` · `bad-id` · `bad-author` ·
+`bad-created-at` · `bad-signature-format` · `payload-not-an-object` · `<field>:not-a-string` ·
+`<field>:empty` · `<field>:too-long` · `<field>:absurdly-long` · `publicKey:author-mismatch` ·
+`invalid-signature` · `no-hello-yet` · `author-mismatch` · `identity-changed`
+
+---
+
 ## Current status
 
 | Item                                            | State                  |
@@ -196,10 +291,12 @@ That chain already works in the template and must not be broken: the updater bra
 | Pulse metadata (name, description, build names) | configured             |
 | `upgrade` link present and valid                | yes — no `INVALID_URL` |
 | `npm start`, worker boot, IPC, clean exit       | verified               |
-| `npm run lint`, `npm test`                      | passing                |
+| `npm run lint`, `npm test`                      | passing (21 tests)     |
+| Two instances discovering + exchanging events   | verified               |
+| Persistent identity, stable fingerprint         | verified               |
 | Standalone build + launch (darwin-arm64)        | verified               |
 | `pear build` / `stage` / `seed`                 | **not yet run**        |
 | `pear install pear://…`                         | **not yet verified**   |
 | OTA update on an installed copy                 | **not yet verified**   |
 
-Next: Hyperswarm — connect two Pulse instances on a derived Space topic.
+Next: Corestore — durable, replicated social history.

@@ -15,7 +15,8 @@ const dir = require('bare-storage')
 const { isBareKit } = require('which-runtime')
 
 const identityStore = require('../lib/identity.js')
-const PulseNetwork = require('./network.js')
+const PulsePresence = require('./network.js')
+const PulseSpace = require('./space.js')
 
 // Mobile does not put the executable path (argv[0]) and worker entry (argv[1])
 // in the worker's argv, so config indices shift.
@@ -47,8 +48,25 @@ const log = (text) => send({ type: 'LOG', text })
 
 pear.updater.on('error', (err) => log(`[updater] ${err.message}`))
 
+// One replication hookup for the whole root store, covering the updater drive
+// and every core in the Space's namespace. Corestore multiplexes them onto the
+// one socket, so this must happen exactly once per connection.
+//
+// Connections are remembered because the Space is not open yet during the
+// first-run display name prompt, and a peer that connected in the meantime
+// still needs its wakeup stream registered.
+const connections = new Set()
+
+swarm.on('connection', (connection) => {
+  store.replicate(connection)
+
+  connections.add(connection)
+  connection.on('close', () => connections.delete(connection))
+
+  if (space !== null) space.addStream(connection)
+})
+
 if (updaterConfig.updates !== false) {
-  swarm.on('connection', (connection) => store.replicate(connection))
   swarm.join(pear.updater.drive.core.discoveryKey, {
     client: true,
     server: false
@@ -66,7 +84,8 @@ pear.updater.on('updated', () => pipe.write('updated'))
 const storageDir = updaterConfig.dir
 
 let identity = null
-let network = null
+let space = null
+let presence = null
 
 async function bootIdentity() {
   if (resetRequested) {
@@ -79,7 +98,7 @@ async function bootIdentity() {
   if (identity === null && requestedName !== '') {
     identity = await identityStore.createIdentity(storageDir, requestedName)
     send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: true })
-    await startNetwork()
+    await startSpace()
     return
   }
 
@@ -91,7 +110,7 @@ async function bootIdentity() {
   }
 
   send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: false })
-  await startNetwork()
+  await startSpace()
 }
 
 async function createIdentity(displayName) {
@@ -106,30 +125,70 @@ async function createIdentity(displayName) {
   identity = await identityStore.createIdentity(storageDir, name.displayName)
   send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: true })
 
-  await startNetwork()
+  await startSpace()
 }
 
 /* ---------------------------------------------------------------- pulse --- */
 
-async function startNetwork() {
-  network = new PulseNetwork({ swarm, identity })
+// Storage first, then networking. The Space must be able to materialize its
+// feed from disk before a single peer is allowed to connect, so that a restart
+// shows history immediately instead of waiting for the swarm.
+async function startSpace() {
+  space = new PulseSpace({ store, identity })
 
-  network.on('joined', ({ space, topic }) =>
-    send({ type: 'NETWORK_READY', space, topic, storage: pear.storage })
-  )
-  network.on('peer-connected', ({ peer, peers }) => send({ type: 'PEER_CONNECTED', peer, peers }))
-  network.on('peer-identified', (info) => send({ type: 'PEER_IDENTIFIED', ...info }))
-  network.on('peer-disconnected', (info) => send({ type: 'PEER_DISCONNECTED', ...info }))
-  network.on('event', (event) => send({ ...event, type: 'PULSE_EVENT' }))
+  space.on('error', (err) => log(`[space] ${err.message}`))
+  space.on('warning', (err) => log(`[space] ${err.message}`))
+
+  // Autobase reorders and reapplies blocks as causal information arrives, so
+  // the only honest signal is "it changed" -- the foreground re-reads the feed
+  // rather than trying to patch a list it does not own.
+  space.on('feed-update', () => {
+    sendFeed().catch((err) => log(`[space] ${err.message}`))
+  })
+
+  await space.ready()
+
+  // Anything that connected while we were still booting.
+  for (const connection of connections) space.addStream(connection)
+
+  send({
+    type: 'READY',
+    identity: identity.getPublicIdentity(),
+    space: { name: space.name, id: space.shortId, writerKey: space.writerKey },
+    storage: storageDir
+  })
+
+  await sendFeed()
+  await startPresence()
+}
+
+async function startPresence() {
+  presence = new PulsePresence({
+    swarm,
+    identity,
+    topic: space.topic,
+    space: space.name
+  })
+
+  presence.on('peer-connected', ({ peer, peers }) => send({ type: 'PEER_CONNECTED', peer, peers }))
+  presence.on('peer-identified', (info) => send({ type: 'PEER_IDENTIFIED', ...info }))
+  presence.on('peer-disconnected', (info) => send({ type: 'PEER_DISCONNECTED', ...info }))
 
   // Concise, rate-free warning. The peer is identified by its connection id, so
   // a noisy peer is attributable without echoing anything it sent us.
-  network.on('invalid-event', ({ peer, reason, detail }) =>
-    log(`[network] dropped event from ${peer}: ${reason}${detail ? ` (${detail})` : ''}`)
+  presence.on('invalid-event', ({ peer, reason, detail }) =>
+    log(`[presence] dropped event from ${peer}: ${reason}${detail ? ` (${detail})` : ''}`)
   )
-  network.on('error', (err) => log(`[network] ${err.message}`))
+  presence.on('error', (err) => log(`[presence] ${err.message}`))
 
-  await network.ready()
+  await presence.ready()
+}
+
+// The materialized feed is the only shape the foreground ever sees. No Autobase,
+// no Hypercore, no Hyperbee.
+async function sendFeed() {
+  if (space === null) return
+  send({ type: 'FEED_UPDATED', feed: await space.getFeed() })
 }
 
 /* ------------------------------------------------------------------ ipc --- */
@@ -170,34 +229,49 @@ async function handle(data) {
   if (message === null || typeof message !== 'object') return
 
   switch (message.type) {
+    // Answers the first-run display name prompt. `INIT` in the contract is
+    // implicit: the worker starts booting the moment it is spawned, and the
+    // foreground is told with READY.
     case 'IDENTITY_CREATE':
       await createIdentity(message.displayName)
       break
 
-    case 'DEV_POST': {
-      if (network === null) return
-      const result = network.post(message.text)
-      send({ type: 'POST_SENT', ...summarise(result) })
+    case 'CREATE_POST':
+      await write(() => space.post(message.text))
       break
-    }
 
-    case 'DEV_REPLY': {
-      if (network === null) return
-      const result = network.reply(message.parentId, message.text)
-      send({ type: 'POST_SENT', ...summarise(result), reply: true })
+    case 'CREATE_REPLY':
+      await write(() => space.reply(message.parentId, message.text))
       break
-    }
+
+    case 'GET_FEED':
+      await sendFeed()
+      break
   }
 }
 
-function summarise(result) {
-  return {
-    ok: result.ok,
-    reason: result.reason ?? null,
-    sent: result.sent ?? 0,
-    id: result.event ? result.event.id : null,
-    text: result.event ? result.event.payload.text : null
+// A write is local and synchronous from the user's point of view: it lands in
+// this device's Autobase writer core and the view updates, whether or not any
+// peer is currently connected. Replication is somebody else's problem, later.
+//
+// Autobase emits `update` after applying, which is what actually pushes the new
+// FEED_UPDATED -- so the happy path deliberately sends nothing here.
+async function write(op) {
+  if (space === null) {
+    send({ type: 'ERROR', reason: 'space-not-ready' })
+    return
   }
+
+  const result = await op()
+
+  if (result.ok === false) {
+    send({ type: 'ERROR', reason: result.reason, detail: result.detail ?? null })
+    return
+  }
+
+  // The view is rebuilt from the log, so a write that applied is already
+  // reflected. This covers the case where `apply` had nothing new to emit.
+  await sendFeed()
 }
 
 /* ------------------------------------------------------------- shutdown --- */
@@ -213,7 +287,11 @@ let teardown = null
 function shutdown() {
   if (teardown === null) {
     teardown = (async () => {
-      if (network !== null) await network.close()
+      // Presence first: it leaves the DHT topic, so we stop being announced
+      // before the sockets go. Then the Space, so no apply is mid-flight when
+      // the store closes underneath it.
+      if (presence !== null) await presence.close()
+      if (space !== null) await space.close()
       await swarm.destroy()
       await pear.close()
       await store.close()

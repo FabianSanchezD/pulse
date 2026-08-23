@@ -1,33 +1,25 @@
-// Pulse networking. Runs in the Bare worker, never in the foreground CLI.
+// Pulse presence. Runs in the Bare worker, never in the foreground CLI.
 //
-// This module knows how to move signed Pulse events between peers. It does not
-// know how identities are generated or stored: it is handed a ready `identity`
-// and only ever calls `sign()` on it. See lib/identity.js and lib/protocol.js.
+// This module answers exactly one question: who is in the room right now. It
+// does that over a protomux channel on the Space's Hyperswarm connections, and
+// it keeps the answer in memory only.
+//
+// Social state -- posts and replies -- does NOT travel through here any more.
+// It is appended to the Space's Autobase and replicated by Corestore over these
+// same sockets. See workers/space.js.
+//
+// The split is deliberate. A post is persistent, replicated, signed history. A
+// peer being online is a fact about a TCP connection that stops being true
+// without anybody writing anything, so persisting it would only ever produce a
+// feed full of ghosts.
 
 const ReadyResource = require('ready-resource')
 const Protomux = require('protomux')
 const c = require('compact-encoding')
-const crypto = require('hypercore-crypto')
 const b4a = require('b4a')
 
 const protocol = require('../lib/protocol.js')
-const { fingerprint, label } = require('../lib/identity.js')
-
-// One fixed development Space for this milestone. Every Pulse instance hashes
-// the same string, so every instance derives the same 32-byte topic without any
-// coordination. blake2b via hypercore-crypto (sodium-universal) is the
-// Bare-compatible hash in this ecosystem -- node's `crypto` is not available.
-//
-// Bumped to v2 to abandon a topic that had accumulated ~12 stale announcements
-// from processes that exited without unannouncing. Peers looking that topic up
-// spent every connection attempt dialling dead addresses and never found each
-// other. The leak itself is fixed in app.js/workers/main.js; this just gets us
-// off the polluted topic rather than waiting out its DHT expiry.
-const DEV_SPACE = 'pulse-dev-space-v2'
-
-function deriveTopic(name) {
-  return crypto.hash(b4a.from(name))
-}
+const { fingerprint, label } = require('../lib/names.js')
 
 // Short id for a *transport* connection, derived from the noise key. Distinct
 // from a Pulse fingerprint, which is derived from a Pulse identity key: one
@@ -36,21 +28,20 @@ function connectionId(publicKey) {
   return b4a.toString(publicKey, 'hex').slice(0, 6)
 }
 
-module.exports = class PulseNetwork extends ReadyResource {
-  constructor({ swarm, identity, space = DEV_SPACE }) {
+module.exports = class PulsePresence extends ReadyResource {
+  constructor({ swarm, identity, topic, space }) {
     super()
 
     this.swarm = swarm
     this.identity = identity
+    this.topic = topic
     this.space = space
-    this.topic = deriveTopic(space)
     this.discovery = null
 
     // connectionId -> { connection, channel, message, identity }
     //
-    // `identity` starts null and is filled in by a verified `peer:hello`. This
-    // is the connection -> Pulse identity mapping for this milestone: purely
-    // in-memory, gone when the process exits, and not yet social presence.
+    // `identity` starts null and is filled in by a verified `peer:hello`. Purely
+    // in-memory: gone when the process exits, by design.
     this.peers = new Map()
 
     this._onconnection = this._handleConnection.bind(this)
@@ -89,11 +80,10 @@ module.exports = class PulseNetwork extends ReadyResource {
 
   /* ---------------------------------------------------------- connections --- */
 
-  // A single swarm is shared with the Pear updater, which runs hypercore
-  // replication over the same sockets. Rather than fight over the raw stream we
-  // open our own protomux channel: protomux is message-oriented, so one
-  // `onmessage` is exactly one Pulse event -- no manual framing, and no
-  // assumption that a `data` chunk is a whole message.
+  // The socket is shared: the Pear updater and the Space's Corestore both run
+  // hypercore replication over it. Rather than fight over the raw stream we open
+  // our own protomux channel -- message-oriented, so one `onmessage` is exactly
+  // one Pulse event, with no manual framing.
   _handleConnection(connection) {
     const id = connectionId(connection.remotePublicKey)
     const mux = Protomux.from(connection)
@@ -152,9 +142,7 @@ module.exports = class PulseNetwork extends ReadyResource {
 
   /* -------------------------------------------------------------- sending --- */
 
-  // Builds, signs and returns an event. Signing happens here and nowhere else,
-  // so there is exactly one code path that can put our key behind a claim.
-  _sign(type, payload) {
+  _sendTo(peer, type, payload) {
     const built = protocol.buildEvent({
       type,
       author: this.identity.publicKeyHex,
@@ -163,51 +151,15 @@ module.exports = class PulseNetwork extends ReadyResource {
 
     if (built.ok === false) return built
 
-    return {
-      ok: true,
-      event: protocol.signEvent(built.event, (bytes) => this.identity.sign(bytes))
-    }
-  }
-
-  _sendTo(peer, type, payload) {
-    const signed = this._sign(type, payload)
-    if (signed.ok === false) return signed
+    const event = protocol.signEvent(built.event, (bytes) => this.identity.sign(bytes))
 
     try {
-      peer.message.send(signed.event)
+      peer.message.send(event)
     } catch {
       return { ok: false, reason: 'send-failed' }
     }
 
-    return signed
-  }
-
-  _broadcast(type, payload) {
-    if (this.closing !== null || this.closed) return { ok: false, reason: 'closed', sent: 0 }
-
-    const signed = this._sign(type, payload)
-    if (signed.ok === false) return { ...signed, sent: 0 }
-
-    let sent = 0
-    for (const peer of this.peers.values()) {
-      try {
-        peer.message.send(signed.event)
-        sent++
-      } catch {
-        // A peer whose socket died mid-send is removed by its own close handler.
-      }
-    }
-
-    return { ok: true, event: signed.event, sent }
-  }
-
-  // Dev post command. Ephemeral by design: nothing is persisted this milestone.
-  post(text) {
-    return this._broadcast('post:create', { text })
-  }
-
-  reply(parentId, text) {
-    return this._broadcast('post:reply', { parentId, text })
+    return { ok: true, event }
   }
 
   /* ------------------------------------------------------------- incoming --- */
@@ -228,37 +180,14 @@ module.exports = class PulseNetwork extends ReadyResource {
 
     const event = result.event
 
-    if (event.type === 'peer:hello') {
-      this._identifyPeer(id, peer, event)
+    // This channel carries presence and nothing else. Posts arrive as Autobase
+    // blocks, so a post offered here is either an old build or someone probing.
+    if (event.type !== 'peer:hello') {
+      this.emit('invalid-event', { peer: id, reason: 'unexpected-type', detail: event.type })
       return
     }
 
-    // A verified signature proves the author signed the event; it does not
-    // prove the author is who is on the other end of this socket. Until we have
-    // replication there is no legitimate reason for those to differ, so a post
-    // from anyone other than this connection's introduced identity is dropped.
-    if (peer.identity === null) {
-      this.emit('invalid-event', { peer: id, reason: 'no-hello-yet' })
-      return
-    }
-
-    if (peer.identity.publicKey !== event.author) {
-      this.emit('invalid-event', { peer: id, reason: 'author-mismatch' })
-      return
-    }
-
-    this.emit('event', {
-      peer: id,
-      kind: event.type,
-      id: event.id,
-      createdAt: event.createdAt,
-      author: event.author,
-      fingerprint: peer.identity.fingerprint,
-      displayName: peer.identity.displayName,
-      label: peer.identity.label,
-      parentId: event.payload.parentId ?? null,
-      text: event.payload.text
-    })
+    this._identifyPeer(id, peer, event)
   }
 
   _identifyPeer(id, peer, event) {
@@ -283,6 +212,4 @@ module.exports = class PulseNetwork extends ReadyResource {
   }
 }
 
-module.exports.DEV_SPACE = DEV_SPACE
-module.exports.deriveTopic = deriveTopic
 module.exports.connectionId = connectionId

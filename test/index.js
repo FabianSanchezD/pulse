@@ -5,9 +5,10 @@ const path = require('bare-path')
 const fs = require('bare-fs').promises
 const crypto = require('hypercore-crypto')
 
-const { deriveTopic, connectionId, DEV_SPACE } = require('../workers/network.js')
+const { connectionId } = require('../workers/network.js')
 const protocol = require('../lib/protocol.js')
 const identityStore = require('../lib/identity.js')
+const spaceInfo = require('../lib/space.js')
 
 const { PROTOCOL_VERSION, buildEvent, signEvent, validateEvent, parseEvent, sanitizeText } =
   protocol
@@ -44,13 +45,22 @@ function overTheWire(event) {
 
 /* ------------------------------------------------------------ dev space --- */
 
-test('dev space topic is 32 bytes and deterministic', (t) => {
-  const a = deriveTopic(DEV_SPACE)
-  const b = deriveTopic(DEV_SPACE)
+test('the Space key and topic are deterministic, so peers need no invite', (t) => {
+  t.is(spaceInfo.genesisKey().byteLength, 32)
+  t.is(spaceInfo.topic().byteLength, 32, 'hyperswarm requires a 32-byte topic')
 
-  t.is(a.byteLength, 32, 'hyperswarm requires a 32-byte topic')
-  t.ok(b4a.equals(a, b), 'every Pulse instance derives the same topic')
-  t.absent(b4a.equals(a, deriveTopic('other-space')), 'different spaces differ')
+  t.ok(
+    b4a.equals(spaceInfo.genesisKey(), spaceInfo.genesisKey()),
+    'every Pulse instance derives the same Space'
+  )
+  t.absent(
+    b4a.equals(spaceInfo.genesisKey('General'), spaceInfo.genesisKey('Other')),
+    'different Space names are different Spaces'
+  )
+  t.absent(
+    b4a.equals(spaceInfo.genesisKey(), spaceInfo.topic()),
+    'the topic is the discovery key, never the Space key itself'
+  )
 })
 
 test('connectionId is a short stable hex id', (t) => {

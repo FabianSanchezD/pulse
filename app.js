@@ -22,6 +22,11 @@ module.exports = class App extends ReadyResource {
     this.pipe = null
     this.peers = 0
     this.identity = null
+
+    // The last materialized feed the worker sent. The foreground owns no
+    // networking and no storage: this is a render cache, not a source of truth.
+    this.feed = []
+    this.space = null
   }
 
   _open() {
@@ -126,8 +131,16 @@ module.exports = class App extends ReadyResource {
         this.identity = message.identity
         this.emit('identity-ready', message)
         break
-      case 'NETWORK_READY':
-        this.emit('network-ready', message)
+      // Not 'ready': ReadyResource already emits that for its own lifecycle,
+      // and a listener for one would silently receive the other.
+      case 'READY':
+        this.identity = message.identity
+        this.space = message.space
+        this.emit('space-ready', message)
+        break
+      case 'FEED_UPDATED':
+        this.feed = message.feed
+        this.emit('feed-updated', message.feed)
         break
       case 'PEER_CONNECTED':
         this.peers = message.peers
@@ -140,11 +153,8 @@ module.exports = class App extends ReadyResource {
         this.peers = message.peers
         this.emit('peer-disconnected', message)
         break
-      case 'PULSE_EVENT':
-        this.emit('event', message)
-        break
-      case 'POST_SENT':
-        this.emit('post-sent', message)
+      case 'ERROR':
+        this.emit('worker-error', message)
         break
       case 'LOG':
         this.emit('message', message.text)
@@ -159,13 +169,18 @@ module.exports = class App extends ReadyResource {
     this._send(JSON.stringify({ type: 'IDENTITY_CREATE', displayName }))
   }
 
-  // Asks the worker to sign a post and send it to every connected Pulse peer.
+  // Asks the worker to sign a post and append it to the Space. There is no
+  // "sent" -- the write is local and persistent, and replication follows.
   post(text) {
-    this._send(JSON.stringify({ type: 'DEV_POST', text }))
+    this._send(JSON.stringify({ type: 'CREATE_POST', text }))
   }
 
   reply(parentId, text) {
-    this._send(JSON.stringify({ type: 'DEV_REPLY', parentId, text }))
+    this._send(JSON.stringify({ type: 'CREATE_REPLY', parentId, text }))
+  }
+
+  getFeed() {
+    this._send(JSON.stringify({ type: 'GET_FEED' }))
   }
 
   _send(message) {

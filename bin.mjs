@@ -67,9 +67,14 @@ const app = new App({
 // prompt, 'ready' -> identity loaded and posting is live.
 let mode = 'starting'
 
-// Short id -> full event id, so `/reply` can take the 8 characters printed next
-// to a post rather than a 32-character hex string. Ephemeral, like the posts.
+// Short id -> full post id, so `/reply` can take the 8 characters printed next
+// to a post rather than a 32-character hex string. Rebuilt from every feed.
 const recent = new Map()
+
+// Status lines survive a redraw, so diagnostics are not wiped by the next feed
+// update. Only the last few: this is a debug strip, not a log viewer.
+const STATUS_LINES = 5
+const status = []
 
 app.on('message', (message) => print(message))
 app.on('updating', () => print('[updater] getting new update'))
@@ -90,10 +95,17 @@ app.on('identity-ready', ({ identity, created }) => {
   print(created ? `[identity] created ${identity.label}` : `[identity] you are ${identity.label}`)
 })
 
-app.on('network-ready', ({ space, topic }) => {
-  print(`[network] joined dev space ${space}`)
-  print(`[network] topic ${topic.slice(0, 16)}...`)
+app.on('space-ready', ({ space }) => {
+  print(`[space] ${space.name} · ${space.id}`)
+  print(`[space] writer ${space.writerKey.slice(0, 12)}`)
 })
+
+// The worker owns the feed; the foreground just draws whatever it last sent.
+app.on('feed-updated', () => render())
+
+app.on('worker-error', ({ reason, detail }) =>
+  print(`[error] ${reason}${detail ? ` (${detail})` : ''}`)
+)
 
 // The bare connection event is noise until we know who is on the other end, so
 // the human-readable line waits for the signed peer:hello.
@@ -102,30 +114,6 @@ app.on('peer-identified', ({ identity }) => print(`Peer connected:\n${clean(iden
 app.on('peer-disconnected', ({ peer, identity }) =>
   print(`[network] peer disconnected ${identity ? clean(identity.label) : peer}`)
 )
-
-app.on('event', (event) => {
-  const short = event.id.slice(0, 8)
-  recent.set(short, event.id)
-
-  const header = `${clean(event.label)}  [${short}]`
-
-  if (event.kind === 'post:reply') {
-    print(`${header} ↳ ${event.parentId.slice(0, 8)}\n${clean(event.text)}`)
-    return
-  }
-
-  print(`${header}\n${clean(event.text)}`)
-})
-
-app.on('post-sent', ({ ok, reason, sent, id }) => {
-  if (ok === false) {
-    print(`[post] not sent: ${reason}`)
-    return
-  }
-
-  if (id !== null) recent.set(id.slice(0, 8), id)
-  if (sent === 0) print('[network] no peers connected, nothing sent')
-})
 
 process.on('SIGHUP', () => shutdown(129))
 process.on('SIGINT', () => shutdown(130))
@@ -139,10 +127,52 @@ function clean(text) {
   return protocol.sanitizeText(text)
 }
 
-// Reprints the prompt after async output so the input line is never orphaned.
+// Status output. Kept in a ring buffer so the next feed redraw does not wipe it.
 function print(block) {
-  const lines = String(block).split('\n')
-  process.stdout.write(`\r\u001b[K${lines.join('\n')}\n`)
+  for (const line of String(block).split('\n')) {
+    status.push(line)
+    if (status.length > STATUS_LINES) status.shift()
+  }
+
+  if (mode === 'ready') {
+    render()
+    return
+  }
+
+  process.stdout.write(`\r\u001b[K${String(block)}\n`)
+  prompt()
+}
+
+// Redraws the whole screen from the last feed the worker sent.
+//
+// A full repaint on every update, deliberately: the feed is materialized state
+// that Autobase may reorder, so there is no reliable append-only rendering to
+// do. This is not the TUI -- it exists to verify the architecture.
+function render() {
+  recent.clear()
+
+  const out = [`PULSE · ${clean(app.space?.name ?? 'General')}`, `Peers: ${app.peers}`, '']
+
+  if (app.feed.length === 0) out.push('(no posts yet)', '')
+
+  for (const post of app.feed) {
+    const short = post.id.slice(0, 8)
+    recent.set(short, post.id)
+
+    out.push(`${clean(post.label)}  [${short}]`, clean(post.text))
+
+    for (const reply of post.replies) {
+      recent.set(reply.id.slice(0, 8), reply.id)
+      out.push(`  ↳ ${clean(reply.label)}`, `    ${clean(reply.text)}`)
+    }
+
+    out.push('')
+  }
+
+  for (const line of status) out.push(clean(line))
+
+  // Home, draw, clear everything below: no flicker from a full erase first.
+  process.stdout.write('\u001b[H' + out.map((line) => line + '\u001b[K\n').join('') + '\u001b[J')
   prompt()
 }
 
@@ -221,8 +251,9 @@ function onLine(line) {
     return true
   }
 
+  // No local echo: the write goes to the Autobase and comes back as a feed
+  // update, so what is on screen is always what actually persisted.
   app.post(line)
-  print(`${clean(app.identity.label)}\n${clean(line)}`)
   return true
 }
 
@@ -235,6 +266,7 @@ function onCommand(line) {
         [
           '/whoami            show this installation identity',
           '/peers             connected peer count',
+          '/feed              redraw the feed from the worker',
           '/reply <id> <text> reply to a post by its short id',
           '/quit              exit'
         ].join('\n')
@@ -255,6 +287,10 @@ function onCommand(line) {
       print(`[network] ${app.peers} peer${app.peers === 1 ? '' : 's'} connected`)
       break
 
+    case '/feed':
+      app.getFeed()
+      break
+
     case '/reply': {
       const short = rest[0] || ''
       const text = rest.slice(1).join(' ')
@@ -266,7 +302,6 @@ function onCommand(line) {
       }
 
       app.reply(parentId, text)
-      print(`${clean(app.identity.label)} ↳ ${parentId.slice(0, 8)}\n${clean(text)}`)
       break
     }
 

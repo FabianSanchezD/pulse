@@ -22,13 +22,25 @@ const PulseSpace = require('./space.js')
 // in the worker's argv, so config indices shift.
 const argv = (index) => Bare.argv[index + (isBareKit ? 0 : 2)]
 
+// pear-runtime-updater picks a random delay up to this value before acting on a
+// release that lands while Pulse is already running. (A release found during the
+// first 60s after boot is taken immediately, and so is one already published when
+// we start.) The library default is one hour, which is right for a long-lived
+// desktop app and useless in a room where everyone updates at once.
+const UPDATE_DELAY = 30_000
+
+// `updating-delta` fires once per mirrored entry; forwarding every one would turn
+// the status strip into a progress spammer, so it is sampled at this interval.
+const UPDATE_DELTA_INTERVAL = 1000
+
 const updaterConfig = {
   updates: argv(0) !== 'false',
   version: argv(1),
   upgrade: argv(2),
   name: argv(3),
   dir: argv(4) || dir.persistent(),
-  app: argv(5)
+  app: argv(5),
+  delay: UPDATE_DELAY
 }
 
 // Display name requested on the command line (`--name fabian`). Only consulted
@@ -46,7 +58,20 @@ const log = (text) => send({ type: 'LOG', text })
 
 /* -------------------------------------------------------------- updater --- */
 
-pear.updater.on('error', (err) => log(`[updater] ${err.message}`))
+// Application update state, mapped from the real pear-runtime-updater event
+// surface -- `update-scheduled`, `updating`, `updating-delta`, `updated`, `error`
+// -- onto Pulse's own IPC vocabulary. No event here is invented, and none of it
+// touches the social protocol: a release is a fact about this installation, not
+// about the Space.
+//
+// The plain-string `updating`/`updated` writes below are a separate concern. They
+// are the applyUpdate handshake the foreground drives, and they stay as they are.
+const sendUpdate = (state, extra = {}) => send({ type: 'UPDATE', state, ...extra })
+
+let deltas = 0
+let lastDelta = 0
+
+pear.updater.on('error', (err) => sendUpdate('ERROR', { message: err.message }))
 
 // One replication hookup for the whole root store, covering the updater drive
 // and every core in the Space's namespace. Corestore multiplexes them onto the
@@ -73,8 +98,33 @@ if (updaterConfig.updates !== false) {
   })
 }
 
-pear.updater.on('updating', () => pipe.write('updating'))
-pear.updater.on('updated', () => pipe.write('updated'))
+pear.updater.on('update-scheduled', (delay) => sendUpdate('SCHEDULED', { delay }))
+
+// `updating` fires only after the updater has compared manifests and found a
+// strictly newer version, so it is both "available" and "started downloading".
+pear.updater.on('updating', () => {
+  deltas = 0
+  lastDelta = 0
+  sendUpdate('AVAILABLE')
+  sendUpdate('DOWNLOADING', { files: 0 })
+  pipe.write('updating')
+})
+
+pear.updater.on('updating-delta', () => {
+  deltas++
+
+  const now = Date.now()
+  if (now - lastDelta < UPDATE_DELTA_INTERVAL) return
+  lastDelta = now
+
+  sendUpdate('DOWNLOADING', { files: deltas })
+})
+
+// Downloaded and staged into pear-runtime/next, but not yet swapped in.
+pear.updater.on('updated', () => {
+  sendUpdate('READY', { version: pear.updater.nextVersion })
+  pipe.write('updated')
+})
 
 /* ------------------------------------------------------------- identity --- */
 
@@ -213,9 +263,20 @@ async function handle(data) {
   }
 
   if (raw === 'pear:applyUpdate') {
-    await pear.ready()
-    await pear.updater.applyUpdate()
+    // The version has to be read before applyUpdate(), which clears `next` once
+    // the binary is swapped.
+    const version = pear.updater.nextVersion
+
+    try {
+      await pear.ready()
+      await pear.updater.applyUpdate()
+    } catch (err) {
+      sendUpdate('ERROR', { message: err.message })
+      return
+    }
+
     pipe.write('pear:updateApplied')
+    sendUpdate('APPLIED', { version })
     return
   }
 

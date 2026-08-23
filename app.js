@@ -23,6 +23,11 @@ module.exports = class App extends ReadyResource {
     this.peers = 0
     this.identity = null
 
+    // Last updater state the worker reported. Application lifecycle, deliberately
+    // kept away from the social state below: an OTA release says nothing about a
+    // Space, and a Space says nothing about a release.
+    this.update = null
+
     // The last materialized feed the worker sent. The foreground owns no
     // networking and no storage: this is a render cache, not a source of truth.
     this.feed = []
@@ -155,6 +160,10 @@ module.exports = class App extends ReadyResource {
         break
       case 'ERROR':
         this.emit('worker-error', message)
+        break
+      case 'UPDATE':
+        this.update = message
+        this.emit('update', message)
         break
       case 'LOG':
         this.emit('message', message.text)

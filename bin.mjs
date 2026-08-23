@@ -38,7 +38,7 @@ if (cmd.flags.version) {
 }
 
 console.log(`
-PULSE
+PULSE · OTA VERIFIED
 The local social network.
 
 v${pkg.version} · ${isDev ? 'development mode' : 'standalone'}
@@ -80,11 +80,33 @@ const STATUS_LINES = 5
 const status = []
 
 app.on('message', (message) => print(message))
-app.on('updating', () => print('[updater] getting new update'))
-app.on('updating-delta', (delta) => print(`[updater] ${delta}`))
-app.on('updated', () => print('[updater] update complete... applying'))
-app.on('update-applied', () => print('[updater] applied update, restart to run latest version'))
 app.on('error', (err) => console.error('[app:error]', err))
+
+// Updater output. `app.js` still drives the applyUpdate handshake off the raw
+// 'updating'/'updated' messages -- these are the human-readable half, and they
+// are the only place update state is printed, so nothing double-reports.
+app.on('update', ({ state, version, delay, files, message }) => {
+  switch (state) {
+    case 'SCHEDULED':
+      print(`[update] new release seen, checking in ${Math.round(delay / 1000)}s`)
+      break
+    case 'AVAILABLE':
+      print('[update] a newer Pulse is available')
+      break
+    case 'DOWNLOADING':
+      print(`[update] receiving through Pear${files ? ` (${files} files)` : ''}`)
+      break
+    case 'READY':
+      print(`[update] Pulse v${version} ready, applying`)
+      break
+    case 'APPLIED':
+      print(`[update] Pulse v${version} applied -- restart to run it`)
+      break
+    case 'ERROR':
+      print(`[update] failed: ${message}`)
+      break
+  }
+})
 
 app.on('identity-required', ({ reason }) => {
   mode = 'naming'

@@ -10,6 +10,7 @@
     "test": "brittle-bare test/index.js test/space.js test/ui.js",
     "lint": "prettier . --check && lunte",
     "start": "bare bin.mjs --no-updates",
+    "preview": "bare scripts/preview.js",
     "make": "node scripts/make.js",
     "make:darwin-arm64": "bare-build --name pulse --standalone --host darwin-arm64 --out ./out/darwin-arm64 bin.mjs",
     "make:darwin-x64": "bare-build --name pulse --standalone --host darwin-x64 --out ./out/darwin-x64 bin.mjs",

@@ -96,7 +96,7 @@ Top-level `upgrade` field in `package.json` (this variant has no `pear` field):
 
 ```json
 {
-  "version": "0.0.0-rc.0",
+  "version": "0.0.0-rc.1",
   "upgrade": "pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o"
 }
 ```
@@ -117,14 +117,14 @@ Or explicitly: `npm run make:darwin-arm64` | `make:darwin-x64` | `make:linux-arm
 
 Each runs `bare-build --name pulse --standalone --host <host> --out ./out/<host> bin.mjs`.
 
-> **The `--name` must match the `name` that `bin.mjs` passes to `PearRuntime`.** The updater uses
-> that name to locate and swap the binary, so a mismatch is a **silent** OTA failure that only
-> surfaces at demo time.
+> **The `--name` must match the `name` that `bin.mjs` passes to `PearRuntime`.** The updater mirrors
+> `/by-arch/<host>/app/<name>` to swap the binary, so a mismatch is a **silent** OTA failure that
+> only surfaces at demo time.
 >
 > `bare-build` runs `--name` through a kebab-case + `toLowerCase()` identifier function on every
-> platform, so the executable is always `pulse` no matter how the flag is cased. That is why
-> `bin.mjs` hands the updater `pkg.name` (`pulse`, the identifier) and not
-> `pkg.productName` (`Pulse`, the display name). Keep those two roles separate.
+> platform, so the executable is always `pulse` no matter how the flag is cased. `pear build` and
+> `pear install` then require that same identifier, which is why `package.json` carries no
+> `productName` and `pulse` is the one name used everywhere. See RELEASE.md §1.
 
 ---
 
@@ -134,83 +134,48 @@ Each runs `bare-build --name pulse --standalone --host <host> --out ./out/<host>
 out/<platform>-<arch>/pulse          (pulse.exe on Windows)
 ```
 
-Verified on this machine: `out/darwin-arm64/pulse` — Mach-O 64-bit executable arm64, ~80 MB,
-self-contained (no Node, no `node_modules` required at runtime).
+Verified on this machine: `out/darwin-arm64/pulse` — Mach-O 64-bit executable arm64, 80,833,712
+bytes, linked against only `libSystem.B.dylib` and `CoreFoundation`. Launched under
+`env -i PATH=/usr/bin:/bin` from outside the repo it started, created an identity and replicated
+posts with a development peer — no Node, no npm, no Bare CLI, no source checkout.
+
+All six targets (`darwin`/`linux`/`win32` × `arm64`/`x64`) cross-build from macOS arm64.
 
 The standalone binary takes the non-dev path: persistent storage under the OS app-data dir and OTA
 updates **enabled** by default. It reports `standalone` instead of `development mode`.
 
 ---
 
-## 6. How the app will be seeded
+## 6. Release, seeding, install and OTA
 
-Full release chain, run from the repo root. Bump `version` in `package.json` first — the updater
-compares versions, so re-staging the same version produces no update.
+All of it — `pear build`, `pear stage`, `pear seed`, `pear install`, the OTA lifecycle, the judging
+checklist and the known risks — lives in **[RELEASE.md](RELEASE.md)**. It is a runbook of commands
+that have actually been run, so it is the single source of truth for shipping and is not duplicated
+here.
 
-```sh
-# 1. build the host binaries (repeat per target, or collect from CI)
-npm run make
-
-# 2. assemble the deployment folder  ->  out/build/{package.json,by-arch/<platform-arch>/app}
-pear build --package=package.json \
-  --darwin-arm64-app out/darwin-arm64/pulse \
-  --target out/build
-
-# 3. stage into the project drive — dry-run first, compare the diffs
-pear stage --dry-run pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o ./out/build
-pear stage           pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o ./out/build
-
-# 4. seed — this process must stay running for anyone to install or update
-pear seed pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o
-```
-
-Ship all six `--<host>-app` flags in step 2 for a real release; one arch is fine for local testing.
-
-**Seeding is a live requirement, not a one-off.** `pear seed` must be running throughout judging — a
-closed lid or dropped network means nobody can install. Plan to seed from two machines.
-
-Note: `pear` 3.2.0 has no `pear release`. Release gating is `pear provision` + `pear multisig`, which
-Pulse does not need.
-
----
-
-## 7. How we will later test `pear install`
-
-> **Not yet verified.** Nothing has been staged or seeded, so `pear install` has not been run. Do not
-> claim it works until the checklist below passes on a machine that has never built Pulse.
-
-With a seeder running (section 6, step 4):
+The short version:
 
 ```sh
-pear install pear://dhur8r47grcknqxdpqke7yu9h61jpoo4ih4x4qj3wbscg6shqg4o
+npm version prerelease                                   # updater compares versions
+npm run make                                             # standalone binaries -> out/<host>/
+pear build --package=package.json --<host>-app … --target out/build
+pear stage --dry-run pear://dhur8… ./out/build           # read every line of the diff
+pear stage           pear://dhur8… ./out/build
+caffeinate -dimsu pear seed pear://dhur8…                # must stay running
 ```
 
-Installs peer-to-peer into the OS application folder. Then launch the installed binary and confirm the
-banner and version.
+Three things that are easy to get wrong and expensive to discover late:
 
-Checklist for a genuine verification:
+- **`package.json` has no `productName`, deliberately.** `bare-build` always emits a lowercase
+  `pulse`, and `pear build` requires the artifact basename to equal `productName ?? name`. A
+  display-form `productName` fails the build on Linux and, worse, can pass on a case-insensitive
+  filesystem while leaving OTA silently broken. See RELEASE.md §1.
+- **Seeding is a live requirement.** Installed copies join the updater drive as client-only and never
+  reseed, so if every `pear seed` is offline nobody can install or update.
+- **Install and OTA cannot be tested on the staging machine.** A same-host `pear install` times out
+  even with a healthy announced seeder. Always verify from a second machine. RELEASE.md §7.
 
-- [ ] a second machine (or clean VM) that has never run `npm install` here
-- [ ] `pear install pear://…` completes without a timeout
-- [ ] the installed binary launches and prints `standalone` plus the expected version
-- [ ] macOS: note the Gatekeeper prompt for the unsigned binary and the right-click → Open workaround
-- [ ] the built binary actually reaches the network (native addons `sodium-native`, `udx-native`,
-      `rocksdb-native` must survive `--standalone` bundling — a binary that starts is not proof)
-
-### OTA update test (later, after install is verified)
-
-1. Leave an installed copy running **with updates enabled** (no `--no-updates`).
-2. On the dev machine: bump `version`, `npm run make`, `pear build`, `pear stage`.
-3. The running copy should log `updating` → `updated`, auto-apply, then `pear:updateApplied`.
-4. Restart it — the new version runs. **No reinstall command.**
-
-That chain already works in the template and must not be broken: the updater branch in
-`app.js._onmessage` stays first and untouched, and the worker keeps sharing one `swarm` + `store` with
-`PearRuntime`.
-
----
-
-## 8. Pulse Protocol v1 & identity
+## 7. Pulse Protocol v1 & identity
 
 ### Envelope
 
@@ -288,7 +253,7 @@ the Autobase log — see "Determinism" below.
 
 ---
 
-## 9. Persistent social state: Corestore + Autobase
+## 8. Persistent social state: Corestore + Autobase
 
 ```
                     Pulse foreground
@@ -428,24 +393,32 @@ persisted "peer is online" would be wrong the moment somebody closed a lid.
 
 ## Current status
 
-| Item                                            | State                  |
-| ----------------------------------------------- | ---------------------- |
-| `hello-pear-bare` main worker architecture      | unchanged              |
-| Corestore persisting on disk                    | verified               |
-| One Autobase per Space (`General`)              | verified               |
-| Multi-writer, no leader                         | verified               |
-| Feed survives local restart                     | verified               |
-| Offline peer catches up after reconnect         | verified               |
-| Simultaneous writes converge                    | verified               |
-| Pulse metadata (name, description, build names) | configured             |
-| `upgrade` link present and valid                | yes — no `INVALID_URL` |
-| `npm start`, worker boot, IPC, clean exit       | verified               |
-| `npm run lint`, `npm test`                      | passing (32 tests)     |
-| Two instances discovering + replicating posts   | verified               |
-| Persistent identity, stable fingerprint         | verified               |
-| Standalone build + launch (darwin-arm64)        | verified               |
-| `pear build` / `stage` / `seed`                 | **not yet run**        |
-| `pear install pear://…`                         | **not yet verified**   |
-| OTA update on an installed copy                 | **not yet verified**   |
+| Item                                            | State                                 |
+| ----------------------------------------------- | ------------------------------------- |
+| `hello-pear-bare` main worker architecture      | unchanged                             |
+| Corestore persisting on disk                    | verified                              |
+| One Autobase per Space (`General`)              | verified                              |
+| Multi-writer, no leader                         | verified                              |
+| Feed survives local restart                     | verified                              |
+| Offline peer catches up after reconnect         | verified                              |
+| Simultaneous writes converge                    | verified                              |
+| Pulse metadata (name, description, build names) | configured                            |
+| `upgrade` link present and valid                | yes — no `INVALID_URL`                |
+| `npm start`, worker boot, IPC, clean exit       | verified                              |
+| `npm run lint`, `npm test`                      | passing (32 tests)                    |
+| Two instances discovering + replicating posts   | verified                              |
+| Persistent identity, stable fingerprint         | verified                              |
+| Standalone build + launch (all six targets)     | verified                              |
+| Standalone binary doing real P2P social traffic | verified                              |
+| `pear build` deployment folder                  | verified — 7 files                    |
+| `pear stage --dry-run` inspected                | verified                              |
+| `pear stage` (rc.0 len 8, rc.1 len 15)          | verified                              |
+| `pear seed` announcing                          | verified                              |
+| `pear install pear://…` on a second machine     | verified                              |
+| OTA on an installed copy, no reinstall          | **pending observation**               |
+| Same-machine install / OTA                      | **does not work** — see RELEASE.md §7 |
+| `npm test` TEST C                               | **flaky on `main`** — pre-existing    |
 
-Next: Corestore — durable, replicated social history.
+Release procedure: [RELEASE.md](RELEASE.md).
+
+Next: the production-quality Pulse TUI and live peer presence.

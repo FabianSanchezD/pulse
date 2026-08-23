@@ -16,15 +16,19 @@ peer-to-peer and updated peer-to-peer.
 
 ## Status
 
-Early, but alive. Two Pulse instances discover each other on a shared Space topic over Hyperswarm,
-introduce themselves with signed identities, and exchange signed posts and replies — no server
-involved at any point. Each installation has a persistent ed25519 identity, and the Pulse Protocol v1
-envelope is defined, validated and signed end to end.
+Alive, and it looks like a product. Pulse opens on a full-screen social feed, shows who is in the
+room in real time, and posts land on every peer's screen without a server anywhere in the path.
 
-**Nothing is persisted yet.** Posts live only in the moment they are sent; durable replicated social
-history is the next milestone (Corestore, then Autobase).
+- Two instances discover each other on a Space topic over Hyperswarm and introduce themselves with
+  **signed** identities. Each installation has a persistent ed25519 identity.
+- Posts and replies are appended to a **multi-writer Autobase**, replicated by Corestore, and
+  survive restarts — including history that arrived from a peer while you were away.
+- Presence is live and derived from authenticated connections, deduplicated per person.
+- Deployed and updated peer-to-peer: `pear install pear://…`, and OTA on an installed copy.
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for build, run and deployment instructions.
+Next: replies polish, validation and defensive hardening.
+
+See [DEVELOPMENT.md](DEVELOPMENT.md) for build, run and deployment instructions — §9 covers the TUI.
 
 ## How it works
 
@@ -59,15 +63,40 @@ Design commitments:
   the same Space independently and two peers that have never met cannot end up on different ones.
 - **Public key = identity.** No usernames, no passwords, no auth server. Display names are mutable
   metadata; the short handle is the truth — `fabian · @84ac19`.
-- **Presence is derived, never stored.** Who's online comes from live connection state, not history.
+- **Presence is derived, never stored.** Who's online comes from live connection state, not history,
+  and is counted per identity rather than per socket.
 - **Nothing arriving from a peer is trusted.** Every event is validated against its type's schema and
-  its signature checked against the author key it claims, before anything reaches the screen.
+  its signature checked against the author key it claims, before anything reaches the screen — and no
+  remote string can put a control byte on your terminal.
 
 ## Quick start
 
 ```sh
 npm install
 npm start
+```
+
+First run asks for a display name; after that it goes straight to the feed.
+
+| Key       | Does                   |     | Key   | Does          |
+| --------- | ---------------------- | --- | ----- | ------------- |
+| `j` / `↓` | next post              |     | `u`   | who is here   |
+| `k` / `↑` | previous post          |     | `?`   | help          |
+| `p`       | write a post           |     | `esc` | back / cancel |
+| `r`       | reply to selected post |     | `q`   | quit          |
+
+To run a second instance on the same machine, give it its own storage — which also gives it its own
+identity:
+
+```sh
+npm start -- --storage /tmp/pulse-b --name alice
+```
+
+Nothing is ever printed to the terminal while the UI owns it. For diagnostics:
+
+```sh
+npm start -- --debug          # writes <storage>/debug.log
+npm run preview               # render every UI state from fixtures, no worker
 ```
 
 ## Requirements
@@ -77,9 +106,9 @@ npm start
 
 ## Roadmap
 
-~~Peer connectivity~~ → ~~protocol v1 + persistent identity~~ → ~~one replicated Space~~ → real Pear
-deployment (`pear install` + OTA) → full-screen TUI → invite-based Spaces → files over Hyperdrive →
-multiple Spaces.
+~~Peer connectivity~~ → ~~protocol v1 + persistent identity~~ → ~~one replicated Space~~ → ~~real
+Pear deployment (`pear install` + OTA)~~ → ~~full-screen TUI~~ → interaction polish & hardening →
+invite-based Spaces → files over Hyperdrive → multiple Spaces.
 
 Deliberately out of scope: followers, algorithmic feeds, OAuth, tokens, mobile, web dashboards, and
 anything centralized.

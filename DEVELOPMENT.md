@@ -391,33 +391,198 @@ persisted "peer is online" would be wrong the moment somebody closed a lid.
 
 ---
 
+## 9. The terminal UI
+
+`bin.mjs` draws a full-screen frame and reads the keyboard. It imports no Hyperswarm, no Corestore
+and no Autobase — grep it — because every fact on screen arrived over the IPC pipe from the worker.
+
+### Why not a TUI framework
+
+Bare is not Node. There is no `require('tty')`, no `child_process`, no terminfo on disk, and no
+npm-installed native module unless it ships Bare prebuilds. So the usual candidates are not "heavy"
+here, they are non-starters:
+
+| Candidate | Why not                                                                      |
+| --------- | ---------------------------------------------------------------------------- |
+| `blessed` | shells out to `tput` and reads terminfo off the filesystem                   |
+| `ink`     | React plus a custom reconciler plus Node's `stream`                          |
+| `chalk`   | probes Node's `process.env`/`os` for colour support in ways Bare does not do |
+
+What Bare does have is two first-party Holepunch modules that were **already in Pulse's dependency
+tree before this milestone** — `bare-stdio` pulls `bare-tty`, and `bare-stylize`/`bare-inspect` pull
+`bare-ansi-escapes`:
+
+| Module              | What Pulse uses it for                                           |
+| ------------------- | ---------------------------------------------------------------- |
+| `bare-tty`          | raw mode, `columns`/`rows`, and a `resize` event (real SIGWINCH) |
+| `bare-ansi-escapes` | escape-sequence constants and `key-decoder` (bytes → named keys) |
+
+Both are now declared **explicitly** in `dependencies`. They resolved transitively already, but a
+direct `require` on a transitive dependency breaks the day an unrelated package bumps — the same
+reason `bare-fs` was promoted earlier. Nothing else was added, and `bare-tty`'s native binding was
+already being loaded by the old CLI through `process.stdout`, so this milestone introduces **no new
+native dependency** and therefore no new risk to `pear stage`.
+
+### Files
+
+| File               | Owns                                                            | Pure? |
+| ------------------ | --------------------------------------------------------------- | ----- |
+| `lib/ui/ansi.js`   | every escape Pulse may emit; display-width, wrap, pad, `safe()` | yes   |
+| `lib/ui/state.js`  | the UI projection and its reducers                              | yes   |
+| `lib/ui/keys.js`   | `Key` → action                                                  | yes   |
+| `lib/ui/layout.js` | `render(state, now) → string[]`                                 | yes   |
+| `lib/ui/screen.js` | the terminal: alt screen, cursor, raw mode, diff paint, restore | no    |
+| `bin.mjs`          | wiring: worker events in, keystrokes out                        | no    |
+
+Only `screen.js` touches the terminal. Everything else is a pure function, which is why
+`scripts/preview.js` can render every state from fixtures (`npm run preview`) and why `test/ui.js`
+can assert on frames without a pty or a swarm.
+
+### The one structural invariant
+
+`render()` returns exactly `rows` strings, each exactly `columns` display columns wide. Every bug
+that could break a border breaks this, so `test/ui.js` asserts it across every view, eight terminal
+sizes, and hostile input.
+
+Making that hold requires the width helpers to **see through styling**: a cell is styled and _then_
+padded to fit a border, so counting an SGR sequence's bytes as columns is what makes a box lean.
+`ansi.width`/`split`/`truncate`/`pad` skip escapes. That is only sound because of an asymmetry —
+anything from a peer has been through `safe()`, which strips every byte that could begin an escape,
+so an escape reaching the width helpers is necessarily one Pulse put there.
+
+### Terminal safety
+
+Peer text is sanitised three times: on the way into the worker, again by `parseEvent` (a signature
+over unsanitised bytes does not verify), and once more by `safe()` at the point a string enters a
+cell. The third is not redundant — it is the only one positioned where a control byte would actually
+be executed. A hostile post renders as inert literal text (`[2J cleared your screen`), not as a
+command and not as a silent drop.
+
+### Rendering discipline
+
+Repaints are whole-frame and diffed row-by-row in `screen.js`. That is not laziness: Autobase
+reorders the feed as causal information arrives, so there is no correct incremental update to apply.
+Redraw from whatever the worker last said, and let the diff make it cheap.
+
+Nothing prints. The worker is a thread in this same process sharing this same stdout, so one
+`console.log` in it lands in the middle of a frame — there is no "quiet by default" a forgotten log
+statement cannot break. Diagnostics go to `<storage>/debug.log`, and only under `--debug`.
+
+### Presence
+
+Presence is keyed on the **Pulse identity**, not on the socket. Two instances can hold more than one
+connection between them — both sides dial on discovery, a hole punch lands while a relayed connection
+is still up, a peer restarts before its old socket times out — and each carries its own signed
+`peer:hello` from the same key. Counting connections would show "4 peers" in a room of two, so
+`workers/network.js` exposes `people` (deduplicated, earliest connection wins) alongside `peerCount`
+(sockets). The UI renders `people`. Still ephemeral, still never appended to Autobase.
+
+### Network status, worded precisely
+
+Pulse does not know whether the machine has internet, so it never says so. What it knows is how much
+of the _Pulse_ network it can see:
+
+| Label       | Means                                                      |
+| ----------- | ---------------------------------------------------------- |
+| `LOCAL`     | not announced on the topic yet                             |
+| `SEARCHING` | announced, nobody has introduced themselves — not an error |
+| `P2P`       | at least one authenticated peer                            |
+
+None of the three claims anything about connectivity, and none says history is unavailable, because
+it is on disk either way. The word "offline" does not appear in the UI, and `test/ui.js` asserts it.
+
+### IPC
+
+Added this milestone, alongside the existing `FEED_UPDATED` / `UPDATE` / `READY`:
+
+| Direction | Message                                                      |
+| --------- | ------------------------------------------------------------ |
+| fg → w    | `GET_STATE`                                                  |
+| w → fg    | `STATE` — identity, space, posts, peers, network, update     |
+| w → fg    | `PEERS_UPDATED` — `peers` (people) + `connections` (sockets) |
+| w → fg    | `NETWORK_STATUS` — `LOCAL` / `SEARCHING` / `P2P`             |
+
+`STATE` exists so the UI holds no accumulated state it depends on: it can throw its projection away,
+ask again, and be correct. That property is what keeps the boundary honest — a UI that can always
+re-derive never has a reason to patch its own copy of the feed. `PEER_CONNECTED` /
+`PEER_IDENTIFIED` / `PEER_DISCONNECTED` remain, and are now what the debug log is written from.
+
+### Keys
+
+| Key       | Does                   |
+| --------- | ---------------------- |
+| `j` / `↓` | next post              |
+| `k` / `↑` | previous post          |
+| `g` / `G` | first / last post      |
+| `p`       | compose a post         |
+| `r`       | reply to selected post |
+| `u`       | people here (toggles)  |
+| `?`       | help (toggles)         |
+| `esc`     | back / cancel          |
+| `q`       | quit                   |
+| `ctrl+c`  | quit, from any mode    |
+| `ctrl+u`  | clear the composer     |
+| `ctrl+l`  | re-snapshot and redraw |
+
+Two subtleties the decoder forces. Shift arrives as a flag on the unshifted name — `G` is `g` +
+`shift`, and typed text must come from `key.sequence` rather than `key.name` or capitals are
+impossible. And Ctrl+C must be handled explicitly: in raw mode the terminal no longer does it, and a
+full-screen app with no way out is worse than no app.
+
+### Resize and small terminals
+
+`bare-tty` raises `resize` off SIGWINCH. Since the layout is a pure function of size, handling it is
+one assignment and a repaint. Below 24×10 Pulse says "Pulse needs a bigger window" rather than
+emitting a broken frame; the sidebar is dropped under 56 columns and the shortcuts strip under 15
+rows. Verified by resizing a real pty through 200×60 down to 10×3 and back.
+
+### Shutdown
+
+`q`, `ctrl+c` and every signal reach one `shutdown()`. The terminal is restored **first** — the user
+gets their shell back while the swarm is still unannouncing, rather than staring at a frozen frame —
+and then `app.close()` does the real work: the worker stands down, the Space closes, the DHT
+announcement is withdrawn and the swarm is destroyed before the pipe goes. `uncaughtException` and
+`unhandledRejection` also restore the terminal, because raw mode and a hidden cursor outlive the
+process and a user who has to run `reset` remembers that longer than the exception.
+
+---
+
 ## Current status
 
-| Item                                            | State                                 |
-| ----------------------------------------------- | ------------------------------------- |
-| `hello-pear-bare` main worker architecture      | unchanged                             |
-| Corestore persisting on disk                    | verified                              |
-| One Autobase per Space (`General`)              | verified                              |
-| Multi-writer, no leader                         | verified                              |
-| Feed survives local restart                     | verified                              |
-| Offline peer catches up after reconnect         | verified                              |
-| Simultaneous writes converge                    | verified                              |
-| Pulse metadata (name, description, build names) | configured                            |
-| `upgrade` link present and valid                | yes — no `INVALID_URL`                |
-| `npm start`, worker boot, IPC, clean exit       | verified                              |
-| `npm run lint`, `npm test`                      | passing (32 tests)                    |
-| Two instances discovering + replicating posts   | verified                              |
-| Persistent identity, stable fingerprint         | verified                              |
-| Standalone build + launch (all six targets)     | verified                              |
-| Standalone binary doing real P2P social traffic | verified                              |
-| `pear build` deployment folder                  | verified — 7 files                    |
-| `pear stage --dry-run` inspected                | verified                              |
-| `pear stage` (rc.0 len 8, rc.1 len 15)          | verified                              |
-| `pear seed` announcing                          | verified                              |
-| `pear install pear://…` on a second machine     | verified                              |
-| OTA on an installed copy, no reinstall          | **pending observation**               |
-| Same-machine install / OTA                      | **does not work** — see RELEASE.md §7 |
-| `npm test` TEST C                               | **flaky on `main`** — pre-existing    |
+| Item                                              | State                                 |
+| ------------------------------------------------- | ------------------------------------- |
+| `hello-pear-bare` main worker architecture        | unchanged                             |
+| Corestore persisting on disk                      | verified                              |
+| One Autobase per Space (`General`)                | verified                              |
+| Multi-writer, no leader                           | verified                              |
+| Feed survives local restart                       | verified                              |
+| Offline peer catches up after reconnect           | verified                              |
+| Simultaneous writes converge                      | verified                              |
+| Pulse metadata (name, description, build names)   | configured                            |
+| `upgrade` link present and valid                  | yes — no `INVALID_URL`                |
+| `npm start`, worker boot, IPC, clean exit         | verified                              |
+| `npm run lint`, `npm test`                        | passing (68 tests, 367 asserts)       |
+| Two instances discovering + replicating posts     | verified                              |
+| Persistent identity, stable fingerprint           | verified                              |
+| Standalone build + launch (all six targets)       | verified                              |
+| Standalone binary doing real P2P social traffic   | verified                              |
+| `pear build` deployment folder                    | verified — 7 files                    |
+| `pear stage --dry-run` inspected                  | verified                              |
+| `pear stage` (rc.0 len 8, rc.1 len 15)            | verified                              |
+| `pear seed` announcing                            | verified                              |
+| `pear install pear://…` on a second machine       | verified                              |
+| OTA on an installed copy, no reinstall            | **pending observation**               |
+| Same-machine install / OTA                        | **does not work** — see RELEASE.md §7 |
+| `npm test` TEST C                                 | **flaky on `main`** — pre-existing    |
+| Full-screen TUI (feed, people, help, first run)   | verified                              |
+| Live presence deduplicated per identity           | verified — two peers over real swarm  |
+| Posting and replication through the TUI           | verified                              |
+| Replicated history renders after restart          | verified                              |
+| Terminal resize 200x60 -> 10x3 -> back            | verified — no crash, degrades         |
+| Hostile control bytes cannot reach the terminal   | verified — unit + fixture             |
+| Clean exit on `q` and `ctrl+c`, terminal restored | verified — no lingering process       |
+| Standalone binary running the TUI                 | verified                              |
+| `pear install` / OTA re-verification              | **not re-run** — no new native dep    |
 
 Release procedure: [RELEASE.md](RELEASE.md).
 

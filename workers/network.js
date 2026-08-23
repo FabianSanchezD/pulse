@@ -38,17 +38,70 @@ module.exports = class PulsePresence extends ReadyResource {
     this.space = space
     this.discovery = null
 
-    // connectionId -> { connection, channel, message, identity }
+    // connectionId -> { connection, channel, message, identity, connectedAt }
     //
     // `identity` starts null and is filled in by a verified `peer:hello`. Purely
     // in-memory: gone when the process exits, by design.
+    //
+    // Keyed by *connection*, which is not the same as keyed by person -- see
+    // `people` below for why those two numbers differ and which one the UI wants.
     this.peers = new Map()
+
+    // True once we are announced on the topic. The difference between "nobody is
+    // here" and "we have not started looking yet" is a real one, and it is what
+    // separates SEARCHING from LOCAL in the status bar.
+    this.joined = false
 
     this._onconnection = this._handleConnection.bind(this)
   }
 
+  // Open connections, identified or not.
   get peerCount() {
     return this.peers.size
+  }
+
+  // One entry per *person*, which is the number the UI shows.
+  //
+  // Two Pulse instances can end up with more than one socket between them --
+  // both sides dial on discovery, a NAT hole punches while a relayed connection
+  // is still up, a peer restarts before its old socket has timed out -- and each
+  // of those is a separate Hyperswarm connection carrying a separate `peer:hello`
+  // signed by the same key. Counting connections would show "4 peers" in a room
+  // of two, so presence is deduplicated on the Pulse identity, which is the thing
+  // a signature actually attests to.
+  //
+  // Unidentified connections are excluded on purpose: somebody we have not
+  // authenticated is not somebody we can name, and a row in the People view with
+  // no name would be a worse answer than no row.
+  get people() {
+    const byKey = new Map()
+
+    for (const peer of this.peers.values()) {
+      if (peer.identity === null) continue
+
+      const existing = byKey.get(peer.identity.publicKey)
+
+      // Earliest connection wins, so "here since" does not jump backwards when a
+      // second socket to the same person opens.
+      if (existing !== undefined && existing.connectedAt <= peer.connectedAt) continue
+
+      byKey.set(peer.identity.publicKey, {
+        publicKey: peer.identity.publicKey,
+        displayName: peer.identity.displayName,
+        fingerprint: peer.identity.fingerprint,
+        label: peer.identity.label,
+        connectedAt: peer.connectedAt
+      })
+    }
+
+    // Stable order, so the People view does not reshuffle on every repaint.
+    return [...byKey.values()].sort(
+      (a, b) => a.connectedAt - b.connectedAt || (a.publicKey < b.publicKey ? -1 : 1)
+    )
+  }
+
+  get peopleCount() {
+    return this.people.length
   }
 
   get topicHex() {
@@ -63,11 +116,14 @@ module.exports = class PulsePresence extends ReadyResource {
     this.discovery = this.swarm.join(this.topic, { client: true, server: true })
     await this.discovery.flushed()
 
+    this.joined = true
     this.emit('joined', { space: this.space, topic: this.topicHex })
+    this.emit('presence')
   }
 
   async _close() {
     this.swarm.off('connection', this._onconnection)
+    this.joined = false
 
     for (const peer of this.peers.values()) peer.connection.destroy()
     this.peers.clear()
@@ -115,10 +171,13 @@ module.exports = class PulsePresence extends ReadyResource {
   _addPeer(id, connection, channel, message) {
     if (this.peers.has(id)) return
 
-    const peer = { connection, channel, message, identity: null }
+    // Wall-clock, and deliberately so: presence is ephemeral and never reaches
+    // Autobase, so it is not bound by the determinism rules that govern `apply`.
+    const peer = { connection, channel, message, identity: null, connectedAt: Date.now() }
     this.peers.set(id, peer)
 
     this.emit('peer-connected', { peer: id, peers: this.peerCount })
+    this.emit('presence')
 
     // Introduce ourselves the moment the channel is live. The remote learns who
     // we are from a signed event, not from a self-asserted string.
@@ -138,6 +197,7 @@ module.exports = class PulsePresence extends ReadyResource {
       identity: peer.identity,
       peers: this.peerCount
     })
+    this.emit('presence')
   }
 
   /* -------------------------------------------------------------- sending --- */
@@ -209,6 +269,7 @@ module.exports = class PulsePresence extends ReadyResource {
 
     peer.identity = identity
     this.emit('peer-identified', { peer: id, identity, peers: this.peerCount })
+    this.emit('presence')
   }
 }
 

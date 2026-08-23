@@ -221,7 +221,7 @@ version is rejected as `unsupported-protocol` rather than misread.
 {
   protocol: 1,
   id: '<32 hex chars>',        // 16 random bytes, per-event
-  type: 'peer:hello' | 'post:create' | 'post:reply',
+  type: 'peer:hello' | 'space:writer' | 'post:create' | 'post:reply',
   author: '<64 hex chars>',    // ed25519 public key = the Pulse identity
   createdAt: 1755900000000,    // ms epoch
   payload: { ... },            // shape fixed per type
@@ -229,11 +229,12 @@ version is rejected as `unsupported-protocol` rather than misread.
 }
 ```
 
-| type          | payload                  | limits                                       |
-| ------------- | ------------------------ | -------------------------------------------- |
-| `peer:hello`  | `displayName, publicKey` | 1–32 chars; `publicKey` must equal `author`  |
-| `post:create` | `text`                   | 1–500 chars                                  |
-| `post:reply`  | `parentId, text`         | `parentId` is a 32-hex event id; 1–500 chars |
+| type           | payload                  | limits                                       |
+| -------------- | ------------------------ | -------------------------------------------- |
+| `peer:hello`   | `displayName, publicKey` | 1–32 chars; `publicKey` must equal `author`  |
+| `space:writer` | `writerKey, displayName` | `writerKey` is a 64-hex Autobase core key    |
+| `post:create`  | `text`                   | 1–500 chars                                  |
+| `post:reply`   | `parentId, text`         | `parentId` is a 32-hex event id; 1–500 chars |
 
 The ordered field list in `TYPES` (lib/protocol.js) is the single source of truth for both the payload
 shape and the canonical signing order, so the two cannot drift apart.
@@ -277,9 +278,151 @@ the first 6 hex characters of the public key — a human disambiguator, never a 
 Concise warning to the log, event dropped, worker unaffected:
 
 `not-an-object` · `unsupported-protocol` · `unknown-type` · `bad-id` · `bad-author` ·
-`bad-created-at` · `bad-signature-format` · `payload-not-an-object` · `<field>:not-a-string` ·
-`<field>:empty` · `<field>:too-long` · `<field>:absurdly-long` · `publicKey:author-mismatch` ·
-`invalid-signature` · `no-hello-yet` · `author-mismatch` · `identity-changed`
+`bad-created-at` · `created-at-in-future` · `bad-signature-format` · `payload-not-an-object` ·
+`<field>:not-a-string` · `<field>:empty` · `<field>:too-long` · `<field>:absurdly-long` ·
+`publicKey:author-mismatch` · `invalid-signature` · `unexpected-type` · `identity-changed`
+
+`created-at-in-future` is separate from `bad-created-at` on purpose. It is the only rejection that
+depends on the wall clock, and it is therefore the only one that is **not** applied when replaying
+the Autobase log — see "Determinism" below.
+
+---
+
+## 9. Persistent social state: Corestore + Autobase
+
+```
+                    Pulse foreground
+                          |
+                  IPC (framed JSON)
+                          |
+                    Bare worker
+                          |
+              +-----------+-----------+
+              |                       |
+         Hyperswarm               Corestore
+              |                       |
+              +---- replication ------+
+                                      |
+                                  Autobase
+                                      |
+                            Hyperbee (the view)
+                                      |
+                              materialized feed
+```
+
+One Space = one Autobase. For this milestone there is exactly one Space, `General`.
+
+### Storage layout
+
+`<storage>/pear-runtime/corestore` — one Corestore, shared with the Pear updater's drive. The Space
+lives in its own namespace (`pulse:space:v1:General`) so its `local` writer core can never collide
+with an updater core. Nothing social is stored anywhere else: there is no JSON cache, and the feed on
+screen is always a materialization of replicated Hypercores.
+
+### Addressing a Space without a server
+
+An Autobase is identified by its bootstrap core's key. Normally the first peer creates that core and
+everybody else has to be told the key out of band, which is what invite and pairing flows exist for.
+
+Pulse instead **derives** the bootstrap keypair from the Space name:
+
+```
+seed    = blake2b('pulse:space:v1:General')
+genesis = ed25519_keypair(seed).publicKey     // the Autobase key
+topic   = discoveryKey(genesis)               // the Hyperswarm topic
+```
+
+Every device computes the same 32-byte Space key from a string compiled into the binary. Nobody is the
+founder, there is nothing to exchange, and two devices that have never met cannot end up on two
+different `General`s. Discovery and replication are keyed on the same value, so any peer met on the
+topic is by definition a peer of this Autobase.
+
+The **secret half of the genesis keypair is derived and immediately discarded** (lib/space.js) and
+never enters a Corestore. That is load-bearing: if a peer held it, that peer would become the genesis
+writer, and two of them appending would fork the core. Because no peer can write to it, the genesis
+core stays empty forever.
+
+### Writer model
+
+Since the genesis core is unwritable, **no peer is ever an Autobase writer** in the membership sense
+and `base.writable` is `false` everywhere. The base is opened `optimistic: true`, which lets a
+non-writer append and makes `apply` the authority on whether a block counts — Autobase keeps an
+optimistic block only if `apply` calls `host.ackWriter()` for it.
+
+So "who may write" becomes a pure function of the block, which is exactly what a signed protocol
+already provides. The credential is a Pulse identity:
+
+- A device's **first** block is a signed `space:writer` event binding its Pulse public key to the
+  Autobase core it appends from. It is appended once, ever — on later boots the binding is already in
+  the view.
+- `apply` accepts that binding only if `payload.writerKey` equals the core the block actually arrived
+  on, then calls `ackWriter()` and records it.
+- Every later block is authorised only if its core is bound **and** bound to the identity that signed
+  it. That second half is what stops a peer lifting a valid signed post out of someone else's log and
+  replaying it as its own: the signature would verify, but it would arrive on the wrong core.
+
+Answering the membership questions directly:
+
+| Question                              | Answer                                                                                                            |
+| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| How does a new writer get authorised? | It authorises itself, per block, by signing with a valid Pulse identity. No human approves anyone.                |
+| Who can add a writer?                 | Nobody — there is no `addWriter` op and no admin. This is an open-door Space by design.                           |
+| What does a read-only peer do?        | Any peer that never appends (or whose blocks fail verification) still replicates and materializes the whole feed. |
+| What invite data is exchanged?        | **None.** The Space key is derived from its name. There is nothing to paste.                                      |
+
+This is deliberately the developer-oriented mechanism the milestone allows, and the trade-off is not
+hidden: anyone who runs the binary can post to `General`. There is no moderation, no removal and no
+private Space. A real Space will need `blind-pairing` invites (the `autopass` pattern) — that is a
+later milestone, and it is a different writer model, not a tweak to this one.
+
+### The view
+
+`open()` returns a Hyperbee over one AutoStore core, which the current Autobase docs name as the usual
+view. Keys:
+
+```
+writers/<coreKey>                          -> { author, displayName }
+posts/<createdAt padded>/<id>              -> post record
+replies/<parentId>/<createdAt padded>/<id> -> reply record
+```
+
+Keys are byte-sorted, so the zero-padded timestamp gives chronological order and the id breaks ties —
+`(createdAt, id)`, identical on every peer. Because the key is derived from the event id, applying the
+same event twice (which happens whenever two peers relay the same block) is idempotent.
+
+`materialize()` reads the newest N posts and attaches each post's replies, which is the only shape the
+foreground ever sees. A reply whose parent does not exist is simply never surfaced: orphans cannot
+corrupt the view, so a reply to a made-up `parentId` is stored and ignored rather than validated
+against a lookup.
+
+### Determinism
+
+`apply` **must** be deterministic. Autobase reorders and replays blocks as causal information
+arrives, and two peers that decided differently about the same block would never converge. So `apply`
+uses no clock, no randomness and no state outside `view`, and calls
+`protocol.parseEvent(value, { clock: false })` — the future-timestamp check is a wire-level concern
+and is enforced when the local user posts, not when a log is replayed.
+
+### Presence stays ephemeral
+
+Nothing about who is online is ever appended. `workers/network.js` keeps the connection → identity map
+in memory, derived from Hyperswarm, and the Autobase holds only posts and replies. A log that
+persisted "peer is online" would be wrong the moment somebody closed a lid.
+
+### Known limitations
+
+- **No indexer ever advances `signedLength`.** Acking requires an indexer, the genesis core is the
+  only indexer, and nobody can write to it. Consequently there are no consensus checkpoints and no
+  fast-forward: a joining peer replays the log rather than jumping to a signed snapshot, and the view
+  is rebuilt on boot. Correct and convergent (verified), but O(history) — fine for a room, not for a
+  year of traffic.
+- **Ordering trusts `createdAt` within the skew window.** A peer with a deliberately skewed clock can
+  place its posts up to 24h off. Every peer still agrees on the same order, so this is a fairness
+  issue, not a convergence one. Ordering by the linearized position instead would fix it.
+- **Open door.** See the writer model above.
+- **Nothing is ever deleted.** No removal, no expiry, no compaction.
+- Display names are captured per post from the writer binding, so renaming needs a profile event that
+  does not exist yet.
 
 ---
 
@@ -288,11 +431,17 @@ Concise warning to the log, event dropped, worker unaffected:
 | Item                                            | State                  |
 | ----------------------------------------------- | ---------------------- |
 | `hello-pear-bare` main worker architecture      | unchanged              |
+| Corestore persisting on disk                    | verified               |
+| One Autobase per Space (`General`)              | verified               |
+| Multi-writer, no leader                         | verified               |
+| Feed survives local restart                     | verified               |
+| Offline peer catches up after reconnect         | verified               |
+| Simultaneous writes converge                    | verified               |
 | Pulse metadata (name, description, build names) | configured             |
 | `upgrade` link present and valid                | yes — no `INVALID_URL` |
 | `npm start`, worker boot, IPC, clean exit       | verified               |
-| `npm run lint`, `npm test`                      | passing (21 tests)     |
-| Two instances discovering + exchanging events   | verified               |
+| `npm run lint`, `npm test`                      | passing (32 tests)     |
+| Two instances discovering + replicating posts   | verified               |
 | Persistent identity, stable fingerprint         | verified               |
 | Standalone build + launch (darwin-arm64)        | verified               |
 | `pear build` / `stage` / `seed`                 | **not yet run**        |

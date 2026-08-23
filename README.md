@@ -52,6 +52,11 @@ Design commitments:
 - **Append-only events, not database rows.** Every social fact (`post:create`, `post:reply`,
   `profile:update`, …) is an immutable event carrying a protocol version, so peers on different
   versions stay compatible.
+- **One Space is one Autobase.** Posts are appended to a multi-writer log, replicated by Corestore
+  over the swarm, and materialized into a Hyperbee the worker reads the feed from. Every device can
+  write; there is no leader and no primary replica.
+- **The Space needs no invite.** Its Autobase key is derived from its name, so every device computes
+  the same Space independently and two peers that have never met cannot end up on different ones.
 - **Public key = identity.** No usernames, no passwords, no auth server. Display names are mutable
   metadata; the short handle is the truth — `fabian · @84ac19`.
 - **Presence is derived, never stored.** Who's online comes from live connection state, not history.
@@ -72,8 +77,9 @@ npm start
 
 ## Roadmap
 
-~~Peer connectivity~~ → ~~protocol v1 + persistent identity~~ → one replicated Space → full-screen
-TUI → presence → files over Hyperdrive → multiple Spaces.
+~~Peer connectivity~~ → ~~protocol v1 + persistent identity~~ → ~~one replicated Space~~ → real Pear
+deployment (`pear install` + OTA) → full-screen TUI → invite-based Spaces → files over Hyperdrive →
+multiple Spaces.
 
 Deliberately out of scope: followers, algorithmic feeds, OAuth, tokens, mobile, web dashboards, and
 anything centralized.

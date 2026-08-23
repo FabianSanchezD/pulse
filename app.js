@@ -20,8 +20,16 @@ module.exports = class App extends ReadyResource {
 
     this.IPC = null
     this.pipe = null
-    this.peers = 0
     this.identity = null
+
+    // Presence, as the worker last reported it. `peers` is people, `connections`
+    // is sockets, and they are different numbers on purpose -- see the `people`
+    // getter in workers/network.js.
+    this.peers = []
+    this.connections = 0
+
+    // 'LOCAL' | 'SEARCHING' | 'P2P'. Not a claim about internet connectivity.
+    this.network = 'LOCAL'
 
     // Last updater state the worker reported. Application lifecycle, deliberately
     // kept away from the social state below: an OTA release says nothing about a
@@ -143,19 +151,40 @@ module.exports = class App extends ReadyResource {
         this.space = message.space
         this.emit('space-ready', message)
         break
+      // A complete snapshot, in reply to GET_STATE. Everything the worker owns,
+      // so the foreground can rebuild its projection from scratch.
+      case 'STATE':
+        this.identity = message.identity
+        this.space = message.space
+        this.feed = message.posts
+        this.peers = message.peers
+        this.connections = message.connections
+        this.network = message.network
+        if (message.update !== null && message.update !== undefined) this.update = message.update
+        this.emit('state', message)
+        break
       case 'FEED_UPDATED':
         this.feed = message.feed
         this.emit('feed-updated', message.feed)
         break
-      case 'PEER_CONNECTED':
+      case 'PEERS_UPDATED':
         this.peers = message.peers
+        this.connections = message.connections
+        this.emit('peers-updated', message)
+        break
+      case 'NETWORK_STATUS':
+        this.network = message.network
+        this.emit('network-status', message)
+        break
+      // The three below are per-connection detail rather than state. They are
+      // what the debug log is written from; the UI renders PEERS_UPDATED.
+      case 'PEER_CONNECTED':
         this.emit('peer-connected', message)
         break
       case 'PEER_IDENTIFIED':
         this.emit('peer-identified', message)
         break
       case 'PEER_DISCONNECTED':
-        this.peers = message.peers
         this.emit('peer-disconnected', message)
         break
       case 'ERROR':
@@ -190,6 +219,12 @@ module.exports = class App extends ReadyResource {
 
   getFeed() {
     this._send(JSON.stringify({ type: 'GET_FEED' }))
+  }
+
+  // Asks for a full snapshot. Cheap, and the foreground is allowed to call it
+  // whenever it would rather re-derive than reason about what it has.
+  getState() {
+    this._send(JSON.stringify({ type: 'GET_STATE' }))
   }
 
   _send(message) {

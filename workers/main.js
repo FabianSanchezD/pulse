@@ -66,7 +66,15 @@ const log = (text) => send({ type: 'LOG', text })
 //
 // The plain-string `updating`/`updated` writes below are a separate concern. They
 // are the applyUpdate handshake the foreground drives, and they stay as they are.
-const sendUpdate = (state, extra = {}) => send({ type: 'UPDATE', state, ...extra })
+// Remembered as well as sent, because the foreground can ask for a snapshot at
+// any time -- including after a repaint that lost the transient message -- and
+// "an update is waiting" is state, not just an event that happened once.
+let lastUpdate = null
+
+const sendUpdate = (state, extra = {}) => {
+  lastUpdate = { state, ...extra }
+  send({ type: 'UPDATE', ...lastUpdate })
+}
 
 let deltas = 0
 let lastDelta = 0
@@ -220,9 +228,15 @@ async function startPresence() {
     space: space.name
   })
 
+  // The granular events stay: they are what the debug log is written from, and
+  // they say things a count cannot ("marco left"). The foreground renders from
+  // PEERS_UPDATED instead, so a peer arriving is one snapshot rather than three
+  // events the UI has to reassemble in the right order.
   presence.on('peer-connected', ({ peer, peers }) => send({ type: 'PEER_CONNECTED', peer, peers }))
   presence.on('peer-identified', (info) => send({ type: 'PEER_IDENTIFIED', ...info }))
   presence.on('peer-disconnected', (info) => send({ type: 'PEER_DISCONNECTED', ...info }))
+
+  presence.on('presence', () => sendPresence())
 
   // Concise, rate-free warning. The peer is identified by its connection id, so
   // a noisy peer is attributable without echoing anything it sent us.
@@ -232,6 +246,50 @@ async function startPresence() {
   presence.on('error', (err) => log(`[presence] ${err.message}`))
 
   await presence.ready()
+  sendPresence()
+}
+
+/* ------------------------------------------------------------- presence --- */
+
+// Network state, stated precisely.
+//
+// None of these three says anything about whether the machine has internet: we
+// do not know that and must not imply it. What we know is how much of the Pulse
+// network we can currently see.
+//
+//   LOCAL      not announced on the topic yet. Nothing has been looked for.
+//   SEARCHING  announced, and nobody has introduced themselves. Normal when you
+//              are the first person in the room, and it is not an error.
+//   P2P        at least one authenticated peer.
+//
+// Note this keys off *identified* peers, not open sockets. A socket to someone
+// who has not completed a signed `peer:hello` is not a peer we can name, and
+// counting it would make the number jump and then jump back.
+function networkState() {
+  if (presence === null || presence.joined === false) return 'LOCAL'
+  if (presence.peopleCount > 0) return 'P2P'
+  return 'SEARCHING'
+}
+
+// Presence and network status travel together because they are derived from the
+// same thing, and sending them separately would let the UI paint a frame where
+// the count and the label disagree.
+let lastNetwork = null
+
+function sendPresence() {
+  if (presence === null) return
+
+  const network = networkState()
+
+  send({
+    type: 'PEERS_UPDATED',
+    peers: presence.people,
+    connections: presence.peerCount
+  })
+
+  if (network === lastNetwork) return
+  lastNetwork = network
+  send({ type: 'NETWORK_STATUS', network })
 }
 
 // The materialized feed is the only shape the foreground ever sees. No Autobase,
@@ -239,6 +297,28 @@ async function startPresence() {
 async function sendFeed() {
   if (space === null) return
   send({ type: 'FEED_UPDATED', feed: await space.getFeed() })
+}
+
+// Everything the foreground needs to draw a complete screen, in one message.
+//
+// This exists so the UI has no accumulated state it depends on: it can throw its
+// projection away -- on a resize, after an error, on a whim -- ask for this, and
+// be correct again. Which is also the property that keeps the boundary honest,
+// because a UI that can always re-derive never has a reason to patch its own copy
+// of the feed.
+async function sendState() {
+  send({
+    type: 'STATE',
+    identity: identity === null ? null : identity.getPublicIdentity(),
+    space:
+      space === null ? null : { name: space.name, id: space.shortId, writerKey: space.writerKey },
+    posts: space === null ? [] : await space.getFeed(),
+    peers: presence === null ? [] : presence.people,
+    connections: presence === null ? 0 : presence.peerCount,
+    network: networkState(),
+    update: lastUpdate,
+    storage: storageDir
+  })
 }
 
 /* ------------------------------------------------------------------ ipc --- */
@@ -307,6 +387,10 @@ async function handle(data) {
 
     case 'GET_FEED':
       await sendFeed()
+      break
+
+    case 'GET_STATE':
+      await sendState()
       break
   }
 }

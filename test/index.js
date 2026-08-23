@@ -172,7 +172,11 @@ test('malformed and hostile events are rejected with a reason', (t) => {
   t.is(reason({ ...good, createdAt: 0 }), 'bad-created-at', 'the epoch')
   t.is(reason({ ...good, createdAt: 'now' }), 'bad-created-at', 'a stringy timestamp')
   t.is(reason({ ...good, createdAt: 1.5e12 + 0.5 }), 'bad-created-at', 'a fractional timestamp')
-  t.is(reason({ ...good, createdAt: Date.now() + 5 * 86400000 }), 'bad-created-at', 'the future')
+  t.is(
+    reason({ ...good, createdAt: Date.now() + 5 * 86400000 }),
+    'created-at-in-future',
+    'the future'
+  )
   t.is(reason({ ...good, signature: undefined }), 'bad-signature-format', 'no signature')
   t.is(reason({ ...good, signature: 'ab' }), 'bad-signature-format', 'a short signature')
   t.is(reason({ ...good, payload: null }), 'payload-not-an-object', 'a null payload')
@@ -391,4 +395,65 @@ test('a stored identity signs events the protocol can verify', async (t) => {
   t.ok(parsed.ok, 'a real identity produces verifiable events')
   t.is(parsed.event.author, identity.publicKeyHex)
   t.ok(identity.verify(protocol.signable(event), event.signature, identity.publicKeyHex))
+})
+
+/* ------------------------------------------------------- apply determinism --- */
+
+// Autobase replays and reorders `apply`, so any check that consults the wall
+// clock would let two peers reach different views of the same log.
+test('validation is deterministic when the clock is ignored', (t) => {
+  const author = signer()
+  const future = Date.now() + 5 * 86400000
+
+  const built = buildEvent({
+    type: 'post:create',
+    author: author.publicKey,
+    payload: { text: 'from a fast clock' },
+    createdAt: future
+  })
+
+  const event = overTheWire(signEvent(built.event, author.sign))
+
+  t.is(parseEvent(event).reason, 'created-at-in-future', 'rejected on the wire')
+  t.ok(parseEvent(event, { clock: false }).ok, 'accepted when replaying a log')
+
+  // The lower bound is a constant, so it stays enforced either way.
+  const ancient = overTheWire(
+    signEvent(
+      buildEvent({
+        type: 'post:create',
+        author: author.publicKey,
+        payload: { text: 'before Pulse existed' },
+        createdAt: 1000
+      }).event,
+      author.sign
+    )
+  )
+
+  t.is(parseEvent(ancient, { clock: false }).reason, 'bad-created-at', 'still bounded below')
+})
+
+test('a space:writer binding cannot claim a key it does not sign for', (t) => {
+  const author = signer()
+  const core = b4a.toString(crypto.randomBytes(32), 'hex')
+
+  const built = buildEvent({
+    type: 'space:writer',
+    author: author.publicKey,
+    payload: { writerKey: core, displayName: 'fabian' }
+  })
+
+  t.ok(built.ok, 'a well-formed binding builds')
+
+  const event = overTheWire(signEvent(built.event, author.sign))
+  t.ok(parseEvent(event).ok, 'and verifies')
+  t.is(parseEvent(event).event.payload.writerKey, core, 'carrying the writer core key')
+
+  // The signature covers writerKey, so a peer cannot rewrite the binding to
+  // point at its own core while keeping someone else's identity.
+  t.absent(
+    parseEvent({ ...event, payload: { ...event.payload, writerKey: core.replace(/^../, 'ff') } })
+      .ok,
+    'a tampered binding does not verify'
+  )
 })

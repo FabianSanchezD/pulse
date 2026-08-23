@@ -3,7 +3,7 @@ const PearRuntime = require('pear-runtime')
 const ReadyResource = require('ready-resource')
 
 module.exports = class App extends ReadyResource {
-  constructor({ dir, app, updates, version, upgrade, name }) {
+  constructor({ dir, app, updates, version, upgrade, name, nick }) {
     super()
 
     this.dir = dir
@@ -12,9 +12,11 @@ module.exports = class App extends ReadyResource {
     this.version = version
     this.upgrade = upgrade
     this.name = name
+    this.nick = nick
 
     this.IPC = null
     this.pipe = null
+    this.peers = 0
   }
 
   _open() {
@@ -24,7 +26,8 @@ module.exports = class App extends ReadyResource {
       this.upgrade,
       this.name,
       this.dir,
-      this.app || ''
+      this.app || '',
+      this.nick
     ])
     this.pipe = new FramedStream(this.IPC)
 
@@ -49,25 +52,62 @@ module.exports = class App extends ReadyResource {
   }
 
   _onmessage(data) {
-    const message = data.toString()
+    const raw = data.toString()
 
-    if (message === 'updating') {
+    // The updater half of the protocol predates Pulse and stays plain strings.
+    if (raw === 'updating') {
       this.emit('updating')
       return
     }
 
-    if (message === 'updated') {
+    if (raw === 'updated') {
       this.emit('updated')
       this._send('pear:applyUpdate')
       return
     }
 
-    if (message === 'pear:updateApplied') {
+    if (raw === 'pear:updateApplied') {
       this.emit('update-applied')
       return
     }
 
-    this.emit('message', message)
+    let message = null
+    try {
+      message = JSON.parse(raw)
+    } catch {
+      this.emit('message', raw)
+      return
+    }
+
+    switch (message.type) {
+      case 'NETWORK_READY':
+        this.emit('network-ready', message)
+        break
+      case 'PEER_CONNECTED':
+        this.peers = message.peers
+        this.emit('peer-connected', message)
+        break
+      case 'PEER_DISCONNECTED':
+        this.peers = message.peers
+        this.emit('peer-disconnected', message)
+        break
+      case 'PULSE_EVENT':
+        this.emit('event', message)
+        break
+      case 'BROADCAST_SENT':
+        this.emit('broadcast-sent', message)
+        break
+      case 'LOG':
+        this.emit('message', message.text)
+        break
+      default:
+        this.emit('message', raw)
+    }
+  }
+
+  // Asks the worker to send `text` to every connected Pulse peer.
+  broadcast(text) {
+    this._send(JSON.stringify({ type: 'DEV_BROADCAST', text }))
   }
 
   _send(message) {

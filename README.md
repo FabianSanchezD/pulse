@@ -1,154 +1,87 @@
-# hello-pear-bare
+# Pulse
 
-> Pear Hello World for Standalone Bare Processes with `pear-runtime` worker
+> The local social network.
+>
+> No accounts. No servers. Peer-to-peer.
 
-End-to-end boilerplate for embedding [pear-runtime] into the [Bare] worker of a [Bare] CLI with peer-to-peer OTA update support.
+Pulse is a local-first, peer-to-peer social network for **physical** communities — hackathons,
+conferences, campuses, coworking spaces, meetups. People in the same place join a **Space** and share
+a feed: posts, replies, who's here right now, and eventually files.
 
-This boilerplate uses the companion [`hello-pear-worker`][hello-pear-worker] as a reusable cross-platform local backend. Keeping networking, storage and updates in a separate worker lets mobile apps, desktop UIs and standalone Bare applications share the same backend implementation while each parent owns its platform-specific interface.
+There is no application backend. No database, no account server, no API, no WebSocket service, no
+cloud. The devices in the room collectively _are_ the network.
 
-- Peer-to-Peer deployment with [pear][pear-docs] CLI
-- Peer-to-Peer Over-the-Air updates with [`pear-runtime`][pear-runtime] module
-- Bare worker process via `PearRuntime.run(...)`
-- Cross-platform standalone distributables via [`bare-build`][bare-build]
+Pulse is a standalone terminal application built on [Pear][pear-docs] and [Bare][bare], deployed
+peer-to-peer and updated peer-to-peer.
 
-## Variants
+## Status
 
-- (current) [`main`](https://github.com/holepunchto/hello-pear-bare/tree/main): runs `pear-runtime` inside a Bare worker thread.
-- [`single-thread`](https://github.com/holepunchto/hello-pear-bare/tree/variant/single-thread): workerless with `pear-runtime` updates.
-- [`daemon`](https://github.com/holepunchto/hello-pear-bare/tree/variant/daemon): runs `pear-runtime` in a detached updater daemon.
+Early. The foundation is in place — Pear/Bare template verified, Pulse metadata configured,
+standalone binary building and launching, OTA updater wired. **The social network itself is not
+implemented yet.** Next up is Hyperswarm peer connectivity.
 
-## Table of Contents
+See [DEVELOPMENT.md](DEVELOPMENT.md) for build, run and deployment instructions.
 
-- [OS Support](#os-support)
-- [Requirements](#requirements)
-- [Development](#development)
-  - [Install Dependencies](#install-dependencies)
-  - [Create an upgrade link](#create-an-upgrade-link)
-  - [Start](#start)
-- [Architecture](#architecture)
-  - [Updates](#updates)
-  - [Workers](#workers)
-- [Peer-to-Peer Deployments](#peer-to-peer-deployments)
-- [Installing Distributables](#installing-distributables)
-- [Scripts](#scripts)
-- [Project Structure](#project-structure)
-- [Troubleshooting](#troubleshooting)
+## How it works
 
-## OS Support
+Pulse is built on the `main` variant of [`hello-pear-bare`][hello-pear-bare]: a foreground terminal
+process that starts a Bare worker and talks to it over framed IPC. The worker is a local backend — it
+owns networking, storage, identity and the Pear OTA updater, so the interface never touches a socket.
 
-- **macOS** — arm64, x64
-- **Linux** — arm64, x64
-- **Windows** — arm64, x64
+```
+   Pulse TUI  (bin.mjs)          feed · input · spaces · people
+        |
+       IPC                       framed-stream over PearRuntime.run
+        |
+   Bare worker  (workers/main.js)
+        |                        identity · Hyperswarm · Corestore
+        |                        Autobase · Pulse protocol · updater
+     P2P swarm
+        |
+   +----+----+----+
+   |         |    |
+ Peer A   Peer B  Peer C
+```
 
-## Requirements
+Design commitments:
 
-- `npm` via [Node.js][nodejs]
-- [pear][pear-docs] - `npx pear`
+- **Append-only events, not database rows.** Every social fact (`post:create`, `post:reply`,
+  `profile:update`, …) is an immutable event carrying a protocol version, so peers on different
+  versions stay compatible.
+- **Public key = identity.** No usernames, no passwords, no auth server. Display names are mutable
+  metadata; the short handle is the truth — `fabian · @84ac19`.
+- **Presence is derived, never stored.** Who's online comes from live connection state, not history.
 
-## Development
-
-### Install Dependencies
+## Quick start
 
 ```sh
 npm install
-```
-
-### Create an upgrade link
-
-This template expects `package.json` to contain a valid `pear://` link in the `upgrade` field. If it still contains the placeholder `pear://<YOUR_KEY_HERE>`, startup will fail with `INVALID_URL`.
-
-Create a link with [`pear touch`](https://docs.pears.com/reference/cli.html#pear-touch-flags-channel):
-
-```sh
-pear touch
-```
-
-Copy the generated `pear://...` link into the `upgrade` field in `package.json`.
-
-### Start
-
-Start app in development mode:
-
-```sh
 npm start
 ```
 
-By default this repo starts with `--no-updates` in development to avoid local dev binaries being swapped while you iterate.
+## Requirements
 
-Enable updates for local flow testing:
+- [Node.js][nodejs] (for `npm` and the build tooling)
+- [`pear`][pear-docs] — `npx pear`
 
-```sh
-npm start -- --updates
-```
+## Roadmap
 
-## Architecture
+Peer connectivity → persistent identity → one replicated Space → full-screen TUI → presence →
+replies → files over Hyperdrive → multiple Spaces.
 
-### Updates
+Deliberately out of scope: followers, algorithmic feeds, OAuth, tokens, mobile, web dashboards, and
+anything centralized.
 
-Updates are managed by the `App` class in `app.js`, which wraps the updater lifecycle as a ready resource and emits update events for `bin.mjs` to log.
+## Credits
 
-The worker uses `pear-runtime` and the configured `upgrade` link in `package.json`.
-
-Per-run disable updates:
-
-```sh
-npm start -- --no-updates
-```
-
-### Workers
-
-The main CLI starts `workers/main.js` as a Bare sidecar and communicates with it over framed IPC.
-
-## Peer-to-Peer Deployments
-
-Use the [`pear`][pear-docs] CLI to deploy applications.
-
-Set the `upgrade` field in `package.json` to your distribution drive link, then follow the default flow from section 4 onward:
-
-[hello-pear-electron: 4. Build Deployment Directory and onward](https://github.com/holepunchto/hello-pear-electron#4-build-deployment-directory-)
-
-## Installing Distributables
-
-Once the `pear://<key>` upgrade link is seeding the build deployment folder the CLI standalone binary can be installed peer-to-peer directly onto the system with Pear:
-
-```sh
-npx pear-install pear://<key>
-```
-
-## Scripts
-
-- `npm start` - run the Bare CLI in dev mode (`bare bin.mjs --no-updates`)
-- `npm test` - run `brittle-bare` tests
-- `npm run lint` - run prettier check and lunte
-- `npm run format` - format repository with prettier
-- `npm run make` - auto-detect host OS/arch and run matching build target
-- `npm run make:darwin-arm64` - build standalone to `out/darwin-arm64`
-- `npm run make:darwin-x64` - build standalone to `out/darwin-x64`
-- `npm run make:linux-arm64` - build standalone to `out/linux-arm64`
-- `npm run make:linux-x64` - build standalone to `out/linux-x64`
-- `npm run make:win32-arm64` - build standalone to `out/win32-arm64`
-- `npm run make:win32-x64` - build standalone to `out/win32-x64`
-
-## Project Structure
-
-- `bin.mjs` - CLI entrypoint and runtime wiring
-- `app.js` - update resource used by the entrypoint
-- `workers/main.js` - Bare worker example
-- `scripts/make.js` - platform/arch build target selector
-- `test/index.js` - brittle-bare tests
-
-## Troubleshooting
-
-- `INVALID_URL: Invalid URL 'pear://<YOUR_KEY_HERE>'` means the placeholder `upgrade` link in `package.json` has not been replaced. Run `pear touch`, then put the generated `pear://...` link in `package.json`.
-- If updates do not trigger, verify `package.json` contains a valid `upgrade` Pear link and that peers are seeding the target drive.
-- If `npm run make` fails on unsupported hosts, run a specific `make:<platform>-<arch>` script or build on a supported host.
-- This template does not implement app-level data persistence; it is a minimal CLI + updater example.
+Built on [`hello-pear-bare`][hello-pear-bare] and the [Holepunch][holepunch] stack — Bare,
+Hyperswarm, HyperDHT, Corestore, Hypercore, Autobase, Hyperdrive. Licensed Apache-2.0; see
+[NOTICE](NOTICE) for upstream attribution.
 
 <!-- Reference Links -->
 
 [pear-docs]: https://docs.pears.com
-[hello-pear-worker]: https://github.com/holepunchto/hello-pear-worker
-[pear-runtime]: https://github.com/holepunchto/pear-runtime
-[Bare]: https://github.com/holepunchto/bare
+[bare]: https://github.com/holepunchto/bare
+[hello-pear-bare]: https://github.com/holepunchto/hello-pear-bare
+[holepunch]: https://holepunch.to
 [nodejs]: https://nodejs.org
-[bare-build]: https://github.com/holepunchto/bare-build

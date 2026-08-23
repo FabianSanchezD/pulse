@@ -1,4 +1,5 @@
-// Pulse worker. Owns all networking and storage; the foreground CLI owns none.
+// Pulse worker. Owns all networking, storage and the secret key; the foreground
+// CLI owns none of them.
 //
 // This started as `require('hello-pear-worker')` and is now inlined, because
 // Pulse and the Pear updater must share a single Hyperswarm instance (one swarm
@@ -13,6 +14,7 @@ const path = require('bare-path')
 const dir = require('bare-storage')
 const { isBareKit } = require('which-runtime')
 
+const identityStore = require('../lib/identity.js')
 const PulseNetwork = require('./network.js')
 
 // Mobile does not put the executable path (argv[0]) and worker entry (argv[1])
@@ -28,7 +30,10 @@ const updaterConfig = {
   app: argv(5)
 }
 
-const nick = argv(6) || 'pulse'
+// Display name requested on the command line (`--name fabian`). Only consulted
+// when there is no identity on disk yet; it never renames an existing one.
+const requestedName = argv(6) || ''
+const resetRequested = argv(7) === 'reset'
 
 const pipe = new FramedStream(Bare.IPC)
 const store = new Corestore(path.join(updaterConfig.dir, 'pear-runtime', 'corestore'))
@@ -36,10 +41,11 @@ const swarm = new Hyperswarm()
 const pear = new PearRuntime({ ...updaterConfig, swarm, store })
 
 const send = (message) => pipe.write(JSON.stringify(message))
+const log = (text) => send({ type: 'LOG', text })
 
 /* -------------------------------------------------------------- updater --- */
 
-pear.updater.on('error', (err) => send({ type: 'LOG', text: `[updater] ${err.message}` }))
+pear.updater.on('error', (err) => log(`[updater] ${err.message}`))
 
 if (updaterConfig.updates !== false) {
   swarm.on('connection', (connection) => store.replicate(connection))
@@ -52,26 +58,87 @@ if (updaterConfig.updates !== false) {
 pear.updater.on('updating', () => pipe.write('updating'))
 pear.updater.on('updated', () => pipe.write('updated'))
 
+/* ------------------------------------------------------------- identity --- */
+
+// The identity lives next to the rest of the application's persistent state, so
+// it survives a process restart, an application restart and an OTA update --
+// the updater swaps the binary, never the storage directory.
+const storageDir = updaterConfig.dir
+
+let identity = null
+let network = null
+
+async function bootIdentity() {
+  if (resetRequested) {
+    const removed = await identityStore.resetIdentity(storageDir)
+    log(removed ? '[identity] previous identity deleted' : '[identity] nothing to reset')
+  }
+
+  identity = await identityStore.loadIdentity(storageDir)
+
+  if (identity === null && requestedName !== '') {
+    identity = await identityStore.createIdentity(storageDir, requestedName)
+    send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: true })
+    await startNetwork()
+    return
+  }
+
+  if (identity === null) {
+    // First run with no `--name`: ask the foreground to prompt. Networking does
+    // not start until we have a key, because every event we send is signed.
+    send({ type: 'IDENTITY_REQUIRED', storage: identityStore.identityFile(storageDir) })
+    return
+  }
+
+  send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: false })
+  await startNetwork()
+}
+
+async function createIdentity(displayName) {
+  if (identity !== null) return
+
+  const name = identityStore.validateDisplayName(displayName)
+  if (name.ok === false) {
+    send({ type: 'IDENTITY_REQUIRED', reason: name.reason })
+    return
+  }
+
+  identity = await identityStore.createIdentity(storageDir, name.displayName)
+  send({ type: 'IDENTITY_READY', identity: identity.getPublicIdentity(), created: true })
+
+  await startNetwork()
+}
+
 /* ---------------------------------------------------------------- pulse --- */
 
-const network = new PulseNetwork({ swarm, nick })
+async function startNetwork() {
+  network = new PulseNetwork({ swarm, identity })
 
-network.on('joined', ({ space, topic }) =>
-  send({ type: 'NETWORK_READY', space, topic, storage: pear.storage })
-)
-network.on('peer-connected', ({ id, peers }) => send({ type: 'PEER_CONNECTED', id, peers }))
-network.on('peer-disconnected', ({ id, peers }) => send({ type: 'PEER_DISCONNECTED', id, peers }))
-network.on('event', (event) => send({ ...event, type: 'PULSE_EVENT' }))
-network.on('invalid-event', ({ id }) =>
-  send({ type: 'LOG', text: `[network] dropped malformed event from ${id}` })
-)
-network.on('error', (err) => send({ type: 'LOG', text: `[network] ${err.message}` }))
+  network.on('joined', ({ space, topic }) =>
+    send({ type: 'NETWORK_READY', space, topic, storage: pear.storage })
+  )
+  network.on('peer-connected', ({ peer, peers }) => send({ type: 'PEER_CONNECTED', peer, peers }))
+  network.on('peer-identified', (info) => send({ type: 'PEER_IDENTIFIED', ...info }))
+  network.on('peer-disconnected', (info) => send({ type: 'PEER_DISCONNECTED', ...info }))
+  network.on('event', (event) => send({ ...event, type: 'PULSE_EVENT' }))
 
-network.ready().catch((err) => send({ type: 'LOG', text: `[network] join failed: ${err.message}` }))
+  // Concise, rate-free warning. The peer is identified by its connection id, so
+  // a noisy peer is attributable without echoing anything it sent us.
+  network.on('invalid-event', ({ peer, reason, detail }) =>
+    log(`[network] dropped event from ${peer}: ${reason}${detail ? ` (${detail})` : ''}`)
+  )
+  network.on('error', (err) => log(`[network] ${err.message}`))
+
+  await network.ready()
+}
 
 /* ------------------------------------------------------------------ ipc --- */
 
-pipe.on('data', async (data) => {
+pipe.on('data', (data) => {
+  handle(data).catch((err) => log(`[worker] ${err.message}`))
+})
+
+async function handle(data) {
   const raw = data.toString()
 
   if (raw === 'pear:applyUpdate') {
@@ -88,19 +155,48 @@ pipe.on('data', async (data) => {
     return
   }
 
-  if (message.type === 'DEV_BROADCAST') {
-    const sent = network.broadcast(message.text)
-    send({ type: 'BROADCAST_SENT', sent, text: message.text })
+  if (message === null || typeof message !== 'object') return
+
+  switch (message.type) {
+    case 'IDENTITY_CREATE':
+      await createIdentity(message.displayName)
+      break
+
+    case 'DEV_POST': {
+      if (network === null) return
+      const result = network.post(message.text)
+      send({ type: 'POST_SENT', ...summarise(result) })
+      break
+    }
+
+    case 'DEV_REPLY': {
+      if (network === null) return
+      const result = network.reply(message.parentId, message.text)
+      send({ type: 'POST_SENT', ...summarise(result), reply: true })
+      break
+    }
   }
-})
+}
+
+function summarise(result) {
+  return {
+    ok: result.ok,
+    reason: result.reason ?? null,
+    sent: result.sent ?? 0,
+    id: result.event ? result.event.id : null,
+    text: result.event ? result.event.payload.text : null
+  }
+}
 
 /* ------------------------------------------------------------- shutdown --- */
 
 // Order matters: leave the topic and drop peer sockets before tearing the swarm
 // down, so we never leave an announcement pointing at a dead process.
 goodbye(async () => {
-  await network.close()
+  if (network !== null) await network.close()
   await swarm.destroy()
   await pear.close()
   await store.close()
 })
+
+bootIdentity().catch((err) => log(`[identity] ${err.message}`))
